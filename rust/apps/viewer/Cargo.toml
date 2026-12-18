@@ -1,0 +1,11 @@
+[package]
+name = "finn-viewer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "FinnOS Viewer — pure-Rust frosted glass image viewer"
+
+[dependencies]
+gtk = "0.18"
+finn-ui = { git = "https://github.com/Finn-Technologies/FinnOS-SDK", rev = "2a9e4ff87b98748e522dbe8480180e9daff70399" }
+finn-session-client = { git = "https://github.com/Finn-Technologies/FinnOS-SDK", rev = "2a9e4ff87b98748e522dbe8480180e9daff70399" }

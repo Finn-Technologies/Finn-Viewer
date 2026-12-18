@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["rust/apps/viewer"]
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"
