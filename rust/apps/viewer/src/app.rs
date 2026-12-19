@@ -21,7 +21,7 @@ use finn_ui::{
     glass::{rounded_rect_path, GlassSidebar, GlassWindow, WindowControlsPill},
     gtk::{
         prelude::{CellLayoutExt, GtkListStoreExtManual},
-        self, gdk, glib, prelude::*, Align, Box, Button, CellRendererText, ColorButton,
+        self, gdk, glib, prelude::*, Align, Box, Button, CellRendererText,
         ComboBoxText, Dialog, DrawingArea, Entry, FileChooserAction, FileChooserDialog,
         FileFilter, Label, ListStore, MessageDialog, MessageType, Orientation, Overlay,
         ResponseType, Scale, ScrolledWindow, TextView, TreeView, TreeViewColumn,
@@ -340,6 +340,7 @@ struct AppState {
     sidebar_root: Box,
     sidebar_list: Box,
     tools_scroll: ScrolledWindow,
+    tools_root: Box,
     tools_box: Box,
     text_scroll: ScrolledWindow,
     text_view: TextView,
@@ -386,14 +387,6 @@ fn rgba_color(color: (u8, u8, u8, u8)) -> String {
     format!("#{:02X}{:02X}{:02X}", color.0, color.1, color.2)
 }
 
-fn rgba_from_rgba(color: &gdk::RGBA) -> (u8, u8, u8, u8) {
-    (
-        (color.red() * 255.0).round().clamp(0.0, 255.0) as u8,
-        (color.green() * 255.0).round().clamp(0.0, 255.0) as u8,
-        (color.blue() * 255.0).round().clamp(0.0, 255.0) as u8,
-        (color.alpha() * 255.0).round().clamp(0.0, 255.0) as u8,
-    )
-}
 
 fn show_message(parent: &gtk::Window, title: &str, message: &str, kind: MessageType) {
     let dialog = MessageDialog::new(
@@ -754,7 +747,7 @@ impl AppState {
         self.info_card.set_visible(false);
         self.hud.set_visible(false);
         self.sidebar_root.set_visible(false);
-        self.tools_scroll.set_visible(false);
+        self.tools_root.set_visible(false);
         self.set_fullscreen(true);
         self.data.slideshow_active.set(true);
         self.data.slideshow_paused.set(false);
@@ -840,7 +833,7 @@ impl AppState {
         self.data.sidebar_visible.set(structured);
         self.sidebar_root.set_visible(structured);
         self.data.tools_visible.set(false);
-        self.tools_scroll.set_visible(false);
+        self.tools_root.set_visible(false);
         self.data.gif_frames.borrow_mut().clear();
         self.rebuild_gallery_strip();
         match kind {
@@ -1833,8 +1826,11 @@ impl AppState {
         self.slideshow_btn
             .set_visible(kind.is_image() && self.data.gallery.borrow().len() > 1);
         self.edit_btn.set_visible(kind.is_image());
-        self.tools_btn
-            .set_visible(kind.is_pdf() && !self.data.read_only.get() || text_like);
+        let tools_visible = kind.is_pdf() && !self.data.read_only.get() || text_like;
+        self.tools_btn.set_visible(tools_visible);
+        if tools_visible {
+            self.tools_btn.set_label(if kind.is_pdf() { "PDF tools" } else { "Reading" });
+        }
         self.find_btn
             .set_visible(paged || kind == DocumentKind::Epub || kind.is_text_like());
         self.save_btn
@@ -2022,10 +2018,11 @@ impl AppState {
                 let page_count = self.data.pages.borrow().len();
                 let current = self.data.current_page.get();
                 let show_thumbs = page_count <= 60;
+                let page_sizes = self.data.pages.borrow().clone();
                 for page in 0..page_count.min(200) {
                     let button = Button::new();
                     button.set_relief(gtk::ReliefStyle::None);
-                    button.set_size_request(SIDEBAR_WIDTH - 24, -1);
+                    button.set_halign(Align::Fill);
                     button.style_context().add_class("viewer-thumb");
                     let is_active = page == current
                         || (self.data.two_page.get()
@@ -2033,13 +2030,15 @@ impl AppState {
                     if is_active {
                         button.style_context().add_class("active");
                     }
-                    let column = Box::new(Orientation::Vertical, 4);
-                    column.set_halign(Align::Center);
+                    let column = Box::new(Orientation::Vertical, 6);
+                    column.set_halign(Align::Fill);
                     if show_thumbs {
+                        let page_w = page_sizes.get(page).map(|size| size.width).unwrap_or(612.0);
+                        let scale = (176.0 / page_w.max(1.0)).clamp(0.06, 0.5);
                         let thumb = {
                             let mut engine = self.engine.borrow_mut();
                             engine
-                                .render(page, 0.16)
+                                .render(page, scale)
                                 .ok()
                                 .and_then(|result| media::load_image_file(&result.path).ok())
                         };
@@ -2047,10 +2046,11 @@ impl AppState {
                             Some(pixbuf) => gtk::Image::from_pixbuf(Some(&pixbuf)),
                             None => gtk::Image::from_icon_name(Some("x-office-document"), gtk::IconSize::LargeToolbar),
                         };
-                        image.set_pixel_size(164);
+                        image.set_halign(Align::Center);
                         column.pack_start(&image, false, false, 0);
                     }
                     let label = Label::new(Some(&format!("Page {}", page + 1)));
+                    label.set_halign(Align::Center);
                     label.style_context().add_class("viewer-thumb-label");
                     if is_active {
                         label.style_context().add_class("active");
@@ -2059,7 +2059,7 @@ impl AppState {
                     button.add(&column);
                     let st_page = st.clone();
                     button.connect_clicked(move |_| st_page.go_to_page(page));
-                    self.sidebar_list.pack_start(&button, false, false, 0);
+                    self.sidebar_list.pack_start(&button, true, true, 0);
                 }
             }
             DocumentKind::Epub => {
@@ -2079,7 +2079,7 @@ impl AppState {
                         st_chapter.refresh_sidebar();
                         st_chapter.update_nav_controls();
                     });
-                    self.sidebar_list.pack_start(&button, false, false, 0);
+                    self.sidebar_list.pack_start(&button, true, true, 0);
                 }
             }
             _ => {
@@ -2109,9 +2109,9 @@ impl AppState {
     fn toggle_tools(&self) {
         let visible = !self.data.tools_visible.get();
         self.data.tools_visible.set(visible);
-        self.tools_scroll.set_visible(visible);
+        self.tools_root.set_visible(visible);
         if visible {
-            reveal(&self.tools_scroll);
+            reveal(&self.tools_root);
             self.refresh_tools_panel();
         }
         self.tools_btn.set_label(if visible { "Hide tools" } else { "Tools" });
@@ -2194,8 +2194,46 @@ fn parse_page_list(input: &str, count: usize) -> Option<Vec<usize>> {
     }
 }
 
+fn color_palette() -> [(&'static str, (u8, u8, u8, u8)); 6] {
+    [
+        ("Orange", (228, 87, 46, 255)),
+        ("Yellow", (255, 209, 0, 255)),
+        ("Red", (220, 38, 38, 255)),
+        ("Blue", (0, 123, 255, 255)),
+        ("Green", (22, 163, 74, 255)),
+        ("Black", (27, 30, 34, 255)),
+    ]
+}
+
+fn color_swatch_button(color: (u8, u8, u8, u8), active: bool) -> Button {
+    let button = Button::new();
+    button.set_relief(gtk::ReliefStyle::None);
+    button.set_focus_on_click(false);
+    button.style_context().add_class("viewer-swatch-btn");
+    if active {
+        button.style_context().add_class("active");
+    }
+    button.set_tooltip_text(Some("Annotation colour"));
+    let area = DrawingArea::new();
+    area.set_size_request(22, 22);
+    area.connect_draw(move |_, cr| {
+        let center_x = 11.0;
+        let center_y = 11.0;
+        cr.arc(center_x, center_y, 8.0, 0.0, std::f64::consts::TAU);
+        set_rgba(cr, color, 1.0);
+        let _ = cr.fill_preserve();
+        set_rgba(cr, (0, 0, 0, 255), 0.18);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+        glib::Propagation::Proceed
+    });
+    button.add(&area);
+    button
+}
+
 fn icon_button(icon_name: &str, tip: &str) -> Button {
     let button = Button::new();
+    button.set_relief(gtk::ReliefStyle::None);
     button.set_image(Some(&gtk::Image::from_icon_name(
         Some(icon_name),
         gtk::IconSize::Menu,
@@ -2208,6 +2246,7 @@ fn icon_button(icon_name: &str, tip: &str) -> Button {
 
 fn tool_button(label: &str, tip: &str) -> Button {
     let button = Button::with_label(label);
+    button.set_relief(gtk::ReliefStyle::None);
     button.set_focus_on_click(false);
     button.set_tooltip_text(Some(tip));
     button.style_context().add_class("viewer-btn");
@@ -2295,6 +2334,7 @@ impl AppState {
             slider.set_draw_value(true);
             slider.set_value_pos(gtk::PositionType::Right);
             slider.set_digits(0);
+            slider.style_context().add_class("viewer-slider");
             let st = self.clone();
             slider.connect_value_changed(move |scale| {
                 st.set_image_edit(key, scale.value().round() as i32);
@@ -2377,14 +2417,17 @@ impl AppState {
         let color_row = Box::new(Orientation::Horizontal, 6);
         let color_label = Label::new(Some("Colour"));
         color_label.set_xalign(0.0);
-        let color = gdk::RGBA::new(228.0 / 255.0, 87.0 / 255.0, 46.0 / 255.0, 1.0);
-        let color_button = ColorButton::with_rgba(&color);
-        let st = self.clone();
-        color_button.connect_color_set(move |button| {
-            st.data.paint_color.set(rgba_from_rgba(&button.rgba()));
-        });
         color_row.pack_start(&color_label, false, false, 0);
-        color_row.pack_start(&color_button, false, false, 0);
+        for (_, swatch_color) in color_palette() {
+            let active = self.data.paint_color.get() == swatch_color;
+            let button = color_swatch_button(swatch_color, active);
+            let st = self.clone();
+            button.connect_clicked(move |_| {
+                st.data.paint_color.set(swatch_color);
+                st.refresh_tools_panel();
+            });
+            color_row.pack_start(&button, false, false, 0);
+        }
         self.tools_box.pack_start(&color_row, false, false, 2);
 
         let width_row = Box::new(Orientation::Horizontal, 6);
@@ -2393,6 +2436,7 @@ impl AppState {
         let width_scale = Scale::with_range(Orientation::Horizontal, 1.0, 24.0, 1.0);
         width_scale.set_hexpand(true);
         width_scale.set_draw_value(true);
+        width_scale.style_context().add_class("viewer-slider");
         width_scale.set_value(f64::from(self.data.paint_width.get()));
         let st = self.clone();
         width_scale.connect_value_changed(move |scale| {
@@ -2554,6 +2598,7 @@ impl AppState {
         slider.set_value(f64::from(self.data.reading_scale.get()));
         slider.set_draw_value(false);
         slider.set_hexpand(true);
+        slider.style_context().add_class("viewer-slider");
         let st = self.clone();
         slider.connect_value_changed(move |scale| {
             st.data.reading_scale.set(scale.value().round() as i32);
@@ -2627,47 +2672,44 @@ impl AppState {
 
         self.tools_box
             .pack_start(&section_label("Annotation tool"), false, false, 4);
-        let tools = ComboBoxText::new();
-        for tool in PdfTool::all() {
-            tools.append_text(tool.label());
-        }
-        let active_index = PdfTool::all()
-            .iter()
-            .position(|tool| *tool == self.data.pdf_tool.get())
-            .unwrap_or(0) as i32;
-        tools.set_active(Some(active_index as u32));
-        let st = self.clone();
-        tools.connect_changed(move |combo| {
-            if let Some(index) = combo.active() {
-                let all = PdfTool::all();
-                if let Some(tool) = all.get(index as usize) {
-                    st.data.pdf_tool.set(*tool);
-                    st.data.drag_start.set(None);
-                    st.data.drag_current.set(None);
-                    st.update_nav_controls();
-                    st.canvas.queue_draw();
-                }
+        let tool_grid = gtk::Grid::new();
+        tool_grid.set_column_homogeneous(true);
+        tool_grid.set_column_spacing(4);
+        tool_grid.set_row_spacing(4);
+        for (index, tool) in PdfTool::all().iter().enumerate() {
+            let button = tool_button(tool.label(), "Choose this PDF tool");
+            button.set_hexpand(true);
+            if *tool == self.data.pdf_tool.get() {
+                button.style_context().add_class("active");
             }
-        });
-        self.tools_box.pack_start(&tools, false, false, 2);
+            let st = self.clone();
+            let chosen = *tool;
+            button.connect_clicked(move |_| {
+                st.data.pdf_tool.set(chosen);
+                st.data.drag_start.set(None);
+                st.data.drag_current.set(None);
+                st.update_nav_controls();
+                st.refresh_tools_panel();
+                st.canvas.queue_draw();
+            });
+            tool_grid.attach(&button, (index % 2) as i32, (index / 2) as i32, 1, 1);
+        }
+        self.tools_box.pack_start(&tool_grid, false, false, 2);
 
         let color_row = Box::new(Orientation::Horizontal, 6);
         let color_label = Label::new(Some("Colour"));
         color_label.set_xalign(0.0);
-        let (r, g, b, _) = self.data.annotation_color.get();
-        let color = gdk::RGBA::new(
-            f64::from(r) / 255.0,
-            f64::from(g) / 255.0,
-            f64::from(b) / 255.0,
-            1.0,
-        );
-        let color_button = ColorButton::with_rgba(&color);
-        let st = self.clone();
-        color_button.connect_color_set(move |button| {
-            st.data.annotation_color.set(rgba_from_rgba(&button.rgba()));
-        });
         color_row.pack_start(&color_label, false, false, 0);
-        color_row.pack_start(&color_button, false, false, 0);
+        for (_, swatch_color) in color_palette() {
+            let active = self.data.annotation_color.get() == swatch_color;
+            let button = color_swatch_button(swatch_color, active);
+            let st = self.clone();
+            button.connect_clicked(move |_| {
+                st.data.annotation_color.set(swatch_color);
+                st.refresh_tools_panel();
+            });
+            color_row.pack_start(&button, false, false, 0);
+        }
         self.tools_box.pack_start(&color_row, false, false, 2);
 
         let tip = Label::new(Some(match self.data.pdf_tool.get() {
@@ -4724,11 +4766,11 @@ fn install_css(window: &gtk::Window) {
             format!(
                 r#"
 .viewer-topbar {{
-    background-color: rgba(22, 25, 34, 0.89);
+    background-color: rgba(22, 25, 34, 0.22);
     border-bottom: 1px solid rgba(255, 255, 255, 0.09);
 }}
 .viewer-tabstrip {{
-    background-color: rgba(22, 25, 34, 0.80);
+    background-color: rgba(22, 25, 34, 0.28);
     border-bottom: 1px solid rgba(255, 255, 255, 0.07);
     padding: 4px 12px;
 }}
@@ -4818,7 +4860,7 @@ fn install_css(window: &gtk::Window) {
 }}
 .viewer-info label {{ font-size: 12px; color: #F2F4F8; }}
 .viewer-tools {{
-    background-color: rgba(22, 25, 34, 0.86);
+    background-color: transparent;
     padding: 12px 14px;
 }}
 .viewer-tools label {{ font-size: 13px; color: #F2F4F8; }}
@@ -4916,17 +4958,52 @@ fn install_css(window: &gtk::Window) {
     font-size: 13px;
 }}
 .viewer-tree-view:selected {{ background-color: rgba(0, 123, 255, 0.40); color: #FFFFFF; }}
+
+.viewer-rail-scroll, .viewer-rail-scroll viewport {{ background-color: transparent; }}
+.viewer-btn, .viewer-icon-btn, .viewer-swatch-btn, .viewer-tools-btn {{
+    background-image: none; box-shadow: none; border-image: none; text-shadow: none; outline: none;
+}}
+.viewer-btn:focus, .viewer-icon-btn:focus, .viewer-swatch-btn:focus {{ outline: none; box-shadow: none; }}
+.viewer-swatch-btn {{
+    background: transparent; border: 2px solid transparent; border-radius: 999px; padding: 2px; min-width: 28px; min-height: 28px;
+}}
+.viewer-swatch-btn:hover {{ background-color: rgba(255, 255, 255, 0.08); }}
+.viewer-swatch-btn.active {{ border-color: #007BFF; background-color: rgba(0, 123, 255, 0.18); }}
+.viewer-slider trough {{ background-color: rgba(255, 255, 255, 0.14); min-height: 4px; border-radius: 4px; border: none; }}
+.viewer-slider highlight {{ background-color: #007BFF; min-height: 4px; border-radius: 4px; }}
+.viewer-slider slider {{ background-color: #FFFFFF; border: 1px solid rgba(0, 0, 0, 0.18); min-height: 14px; min-width: 14px; border-radius: 999px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); }}
+.viewer-tree-view, .viewer-tree-view.view {{ background-color: #111319; color: #E6EDF5; }}
+.viewer-tree-view button {{ background-image: none; box-shadow: none; border: none; background-color: transparent; color: #E6EDF5; }}
+.viewer-text-view, .viewer-text-view text {{ font-family: Fixel Display; }}
+menu, .menu {{ background-color: #161922; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 12px; padding: 5px; }}
+menuitem {{ background-color: transparent; border-radius: 6px; padding: 5px 12px; color: #F2F4F8; font-size: 13px; }}
+menuitem:hover {{ background-color: #223B61; color: #DCEBFF; }}
+dialog, messagedialog, .background {{ background-color: #161922; color: #F2F4F8; }}
+dialog button, messagedialog button {{ background-image: none; box-shadow: none; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 6px; padding: 5px 12px; background-color: rgba(255, 255, 255, 0.08); color: #F2F4F8; }}
+dialog button:hover, messagedialog button:hover {{ background-color: rgba(255, 255, 255, 0.14); }}
+entry, dialog entry, messagedialog entry {{ background-image: none; box-shadow: none; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 6px; background-color: #1C202B; color: #F2F4F8; min-height: 28px; padding: 0 8px; }}
+entry:focus {{ border-color: #007BFF; }}
+combobox button, combobox box {{ background-image: none; box-shadow: none; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 6px; background-color: #1C202B; color: #F2F4F8; }}
+checkbutton check {{ background-image: none; box-shadow: none; border: 1px solid rgba(255, 255, 255, 0.20); border-radius: 4px; background-color: #1C202B; }}
+checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; color: white; }}
+.viewer-thumb {{ border-width: 2px; }}
+
+.viewer-tools .viewer-btn {{ background-color: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.10); padding: 4px 8px; }}
+.viewer-tools .viewer-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
+.viewer-tools .viewer-btn.active {{ background-color: rgba(0, 123, 255, 0.28); border-color: #007BFF; color: #DCEBFF; }}
+.viewer-rail-scroll scrollbar slider {{ background-color: rgba(255, 255, 255, 0.20); min-width: 6px; border-radius: 3px; min-height: 24px; }}
+.viewer-rail-scroll scrollbar trough {{ background-color: transparent; }}
 "#
             )
         } else {
             format!(
                 r#"
 .viewer-topbar {{
-    background-color: rgba(251, 251, 253, 0.86);
+    background-color: rgba(251, 251, 253, 0.22);
     border-bottom: 1px solid rgba(0, 0, 0, 0.07);
 }}
 .viewer-tabstrip {{
-    background-color: rgba(251, 251, 253, 0.78);
+    background-color: rgba(251, 251, 253, 0.28);
     border-bottom: 1px solid rgba(0, 0, 0, 0.06);
     padding: 4px 12px;
 }}
@@ -5017,7 +5094,7 @@ fn install_css(window: &gtk::Window) {
 }}
 .viewer-info label {{ font-size: 12px; color: #0F141A; }}
 .viewer-tools {{
-    background-color: rgba(255, 255, 255, 0.90);
+    background-color: transparent;
     padding: 12px 14px;
 }}
 .viewer-tools label {{ font-size: 13px; color: #0F141A; }}
@@ -5113,6 +5190,41 @@ fn install_css(window: &gtk::Window) {
     font-size: 13px;
 }}
 .viewer-tree-view:selected {{ background-color: #DCEBFF; color: #0056B3; }}
+
+.viewer-rail-scroll, .viewer-rail-scroll viewport {{ background-color: transparent; }}
+.viewer-btn, .viewer-icon-btn, .viewer-swatch-btn, .viewer-tools-btn {{
+    background-image: none; box-shadow: none; border-image: none; text-shadow: none; outline: none;
+}}
+.viewer-btn:focus, .viewer-icon-btn:focus, .viewer-swatch-btn:focus {{ outline: none; box-shadow: none; }}
+.viewer-swatch-btn {{
+    background: transparent; border: 2px solid transparent; border-radius: 999px; padding: 2px; min-width: 28px; min-height: 28px;
+}}
+.viewer-swatch-btn:hover {{ background-color: rgba(0, 0, 0, 0.05); }}
+.viewer-swatch-btn.active {{ border-color: #007BFF; background-color: #EEF3FF; }}
+.viewer-slider trough {{ background-color: #E5E9F0; min-height: 4px; border-radius: 4px; border: none; }}
+.viewer-slider highlight {{ background-color: #007BFF; min-height: 4px; border-radius: 4px; }}
+.viewer-slider slider {{ background-color: #FFFFFF; border: 1px solid rgba(0, 0, 0, 0.16); min-height: 14px; min-width: 14px; border-radius: 999px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18); }}
+.viewer-tree-view, .viewer-tree-view.view {{ background-color: #FFFFFF; color: #14181F; }}
+.viewer-tree-view button {{ background-image: none; box-shadow: none; border: none; background-color: transparent; color: #14181F; }}
+.viewer-text-view, .viewer-text-view text {{ font-family: Fixel Display; }}
+menu, .menu {{ background-color: #FFFFFF; border: 1px solid rgba(0, 0, 0, 0.09); border-radius: 12px; padding: 5px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12); }}
+menuitem {{ background-color: transparent; border-radius: 6px; padding: 5px 12px; color: #0F141A; font-size: 13px; }}
+menuitem:hover {{ background-color: #EEF3FF; color: #0056B3; }}
+dialog, messagedialog, .background {{ background-color: #FBFBFD; color: #0F141A; }}
+dialog button, messagedialog button {{ background-image: none; box-shadow: none; border: 1px solid rgba(0, 0, 0, 0.12); border-radius: 6px; padding: 5px 12px; background-color: #FFFFFF; color: #0F141A; }}
+dialog button:hover, messagedialog button:hover {{ background-color: #F4F6FA; }}
+entry, dialog entry, messagedialog entry {{ background-image: none; box-shadow: none; border: 1px solid rgba(0, 0, 0, 0.12); border-radius: 6px; background-color: #FFFFFF; color: #0F141A; min-height: 28px; padding: 0 8px; }}
+entry:focus {{ border-color: #007BFF; }}
+combobox button, combobox box {{ background-image: none; box-shadow: none; border: 1px solid rgba(0, 0, 0, 0.12); border-radius: 6px; background-color: #FFFFFF; color: #0F141A; }}
+checkbutton check {{ background-image: none; box-shadow: none; border: 1px solid rgba(0, 0, 0, 0.20); border-radius: 4px; background-color: #FFFFFF; }}
+checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; color: white; }}
+.viewer-thumb {{ border-width: 2px; }}
+
+.viewer-tools .viewer-btn {{ background-color: rgba(255, 255, 255, 0.72); border: 1px solid rgba(0, 0, 0, 0.08); padding: 4px 8px; }}
+.viewer-tools .viewer-btn:hover {{ background-color: #F4F6FA; }}
+.viewer-tools .viewer-btn.active {{ background-color: #EEF3FF; border-color: #007BFF; color: #0056B3; }}
+.viewer-rail-scroll scrollbar slider {{ background-color: rgba(0, 0, 0, 0.18); min-width: 6px; border-radius: 3px; min-height: 24px; }}
+.viewer-rail-scroll scrollbar trough {{ background-color: transparent; }}
 "#
             )
         }
@@ -5221,7 +5333,8 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     right_box.set_valign(Align::Center);
     right_box.set_margin_end(10);
     let edit_btn = icon_button("document-edit", "Show image editing tools");
-    let tools_btn = icon_button("document-edit", "Show document tools");
+    let tools_btn = tool_button("PDF tools", "Show PDF processing tools");
+    tools_btn.style_context().add_class("viewer-tools-btn");
     let find_btn = icon_button("edit-find", "Search in this document (Ctrl+F)");
     let save_btn = icon_button("document-save", "Export or save a new copy; the source file is never changed");
     let print_btn = icon_button("document-print", "Print the current page or image");
@@ -5255,6 +5368,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let sidebar_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
     sidebar_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     sidebar_scroll.set_vexpand(true);
+    sidebar_scroll.style_context().add_class("viewer-rail-scroll");
     let sidebar_list = Box::new(Orientation::Vertical, 2);
     sidebar_list.set_margin_bottom(8);
     sidebar_list.set_margin_start(4);
@@ -5463,6 +5577,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     video_fwd.set_tooltip_text(Some("Forward 10 seconds"));
     let video_time_lbl = Label::new(Some("0:00 / 0:00"));
     let video_seek = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 0.1);
+    video_seek.style_context().add_class("viewer-slider");
     let video_mute_btn = Button::with_label("Vol");
     video_mute_btn.style_context().add_class("viewer-dock-btn");
     video_mute_btn.set_tooltip_text(Some("Mute or unmute audio"));
@@ -5492,15 +5607,20 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
 
     content.pack_start(&overlay, true, true, 0);
 
-    // ---- docked right tools / inspector panel ----
+    // ---- docked right tools / inspector panel (native glass surface) ----
+    let tools_sidebar = GlassSidebar::new(TOOLS_WIDTH);
     let tools_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
     tools_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    tools_scroll.set_width_request(TOOLS_WIDTH);
+    tools_scroll.set_vexpand(true);
+    tools_scroll.set_overlay_scrolling(false);
+    tools_scroll.style_context().add_class("viewer-rail-scroll");
     let tools_box = Box::new(Orientation::Vertical, 6);
     tools_box.style_context().add_class("viewer-tools");
     tools_scroll.add(&tools_box);
-    hide_initially(&tools_scroll);
-    content.pack_start(&tools_scroll, false, false, 0);
+    tools_sidebar.widget().pack_start(&tools_scroll, true, true, 0);
+    let tools_root = tools_sidebar.widget().clone();
+    hide_initially(&tools_root);
+    content.pack_start(&tools_root, false, false, 0);
 
     root.pack_start(&content, true, true, 0);
     glass.set_child(&root);
@@ -5565,6 +5685,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         sidebar_root,
         sidebar_list,
         tools_scroll,
+        tools_root,
         tools_box,
         text_scroll,
         text_view,
@@ -5678,10 +5799,10 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     state.edit_btn.connect_clicked(move |_| {
         if !st.data.tools_visible.get() {
             st.data.tools_visible.set(true);
-            reveal(&st.tools_scroll);
+            reveal(&st.tools_root);
         } else {
             st.data.tools_visible.set(false);
-            st.tools_scroll.set_visible(false);
+            st.tools_root.set_visible(false);
             st.update_nav_controls();
             return;
         }
@@ -5853,7 +5974,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
                 "edit" => {
                     if !st.data.tools_visible.get() {
                         st.data.tools_visible.set(true);
-                        reveal(&st.tools_scroll);
+                        reveal(&st.tools_root);
                         st.refresh_tools_panel();
                     }
                 }
@@ -6138,7 +6259,7 @@ impl AppState {
                 self.canvas.set_visible(true);
                 reveal(&self.video_dock);
                 self.sidebar_root.set_visible(false);
-                self.tools_scroll.set_visible(false);
+                self.tools_root.set_visible(false);
                 let st = self.clone();
                 let id = glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
                     let Some(player) = st.data.video_player.borrow().clone() else {
