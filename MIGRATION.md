@@ -40,7 +40,7 @@ Qt-only pieces follow.
 | Video | implemented | ffmpeg/ffprobe frame playback on dark stage, bottom transport dock (play/pause, skip, seek, time, audio via ffplay, mute, loop, fullscreen), frame save, playback speed 0.5x to 2x, audio track selection when multiple streams exist, embedded and sidecar SRT/VTT subtitles |
 | Animated GIF playback | implemented | frame decoding in Rust, timed playback, Space pause, frame controls in the image inspector, frame counter in metadata |
 | Tabs/session restore | implemented | conditional 36 px tab strip, close/switch tabs, dirty-PDF discard guard, session restore of tab paths |
-| Menus/global app menu | partially | right-aligned overflow menu with document/edit/view/help actions; translations and D-Bus/KDE global menu remain open |
+| Menus/global app menu | partially | right-aligned overflow menu with document/edit/view/help actions; no in-window global menu bar is rendered; native desktop menu export only when the host provides a global menu; translations remain open |
 | Design system | implemented from Viewer.pen | 48 px glass topbar with grouped page/zoom pills, 248 px rail only for structured docs, image gallery strip with blue selection ring and on-image prev/next, docked 308 px tools/reading panels, reading settings (size/paper), light/dark tokens from UI redesign |
 | Image export extras | implemented | resize width/height, JPEG/WebP quality, image-to-PDF export |
 
