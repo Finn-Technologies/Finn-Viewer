@@ -2188,11 +2188,18 @@ impl AppState {
             }
             parts.join(" · ")
         } else if paged && page_count > 0 {
-            let mut parts = vec![
-                kind.label().to_string(),
-                format!("{page_count} page{}", if page_count == 1 { "" } else { "s" }),
-                format_bytes(self.data.file_size.get()),
-            ];
+            let mut parts = if kind == DocumentKind::Slides {
+                vec![
+                    format!("{page_count} slide{}", if page_count == 1 { "" } else { "s" }),
+                    format_bytes(self.data.file_size.get()),
+                ]
+            } else {
+                vec![
+                    kind.label().to_string(),
+                    format!("{page_count} page{}", if page_count == 1 { "" } else { "s" }),
+                    format_bytes(self.data.file_size.get()),
+                ]
+            };
             if self.data.dirty.get() {
                 parts.push("Edited".into());
             }
@@ -5980,12 +5987,12 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let filename_lbl = Label::new(Some("Viewer"));
     filename_lbl.set_xalign(0.0);
     filename_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    filename_lbl.set_max_width_chars(32);
+    filename_lbl.set_max_width_chars(20);
     style(&filename_lbl, "viewer-title");
     let dims_lbl = Label::new(Some("Open a document"));
     dims_lbl.set_xalign(0.0);
     dims_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    dims_lbl.set_max_width_chars(46);
+    dims_lbl.set_max_width_chars(22);
     style(&dims_lbl, "viewer-dims");
     title_col.pack_start(&filename_lbl, false, false, 0);
     title_col.pack_start(&dims_lbl, false, false, 0);
