@@ -33,14 +33,14 @@ Qt-only pieces follow.
 | PDF reading | implemented | rendered pages from `finn-doc-engine`, fit/zoom/actual size, page jump, one and two-page spread, page thumbnails, search with hit navigation, drag text selection and copy, info card metadata, password prompt |
 | PDF editing | implemented tools | working copy via engine: highlight/underline/strikeout, note, text box, ink, rectangle/ellipse/line/arrow, drawn signature, delete annotation, undo/redo, rotate/delete/move/swap/insert blank/insert pages/extract pages, page numbers, crop box, metadata, watermark, compress copy, protected copy, merge PDFs, redaction marks/apply, form fill/reset, save copy (never overwrites the opened file) |
 | Office | implemented display | Word/ODT/RTF, xlsx/xlsm/ods, pptx/ppt via engine display crates (CraftLibs), read-only notice, page rendering/navigation/zoom/two-page/search where text boxes exist |
-| Text / Markdown / HTML | implemented | native Rust readers, readable text stage; find bar selects matches |
+| Text / Markdown / HTML | implemented | native Rust readers, open-book Reader Mode with Layout Book/Single/Scroll, Size, Margins, text-size stepper and paper swatches; find bar selects matches |
 | CSV / TSV | implemented | RFC 4180 parser, read-only grid, limits 128 MiB / 200k rows / 1024 columns |
-| EPUB | implemented basic | ZIP + XML spine parser, chapters, chapter navigation, text stage, find bar |
+| EPUB | implemented | ZIP + XML spine parser, chapters, chapter navigation, open-book Reader Mode with Reading settings, find bar |
 | Printing | implemented basic | GTK print operation for current image/page (print dialog/CUPS backend) |
 | Video | implemented | ffmpeg/ffprobe frame playback on dark stage, bottom transport dock (play/pause, skip, seek, time, audio via ffplay, mute, loop, fullscreen), frame save, playback speed 0.5x to 2x, audio track selection when multiple streams exist, embedded and sidecar SRT/VTT subtitles |
 | Animated GIF playback | implemented | frame decoding in Rust, timed playback, Space pause, frame controls in the image inspector, frame counter in metadata |
 | Tabs/session restore | implemented | conditional 36 px tab strip, close/switch tabs, dirty-PDF discard guard, session restore of tab paths |
-| Menus/global app menu | partially | right-aligned overflow menu with document/edit/view/help actions; no in-window global menu bar is rendered; native desktop menu export only when the host provides a global menu; translations remain open |
+| Menus/global app menu | implemented | right-aligned overflow menu; com.canonical.dbusmenu export on the session bus at /MenuBar (`org.finn.Viewer`) and `FINN_GLOBAL_MENU=0` disable; no in-window menu bar is rendered; translations remain open |
 | Design system | implemented from Viewer.pen | 48 px glass topbar with grouped page/zoom pills, 248 px rail only for structured docs, image gallery strip with blue selection ring and on-image prev/next, docked 308 px tools/reading panels, reading settings (size/paper), light/dark tokens from UI redesign |
 | Image export extras | implemented | resize width/height, JPEG/WebP quality, image-to-PDF export |
 

@@ -75,7 +75,7 @@ pub fn probe_streams(path: &Path) -> (Vec<MediaTrack>, Vec<SubtitleTrack>) {
                         let language = tags.and_then(|t| t.get("language")).and_then(|v| v.as_str()).unwrap_or("");
                         let detail = if !title.is_empty() {
                             title.to_string()
-                        } else if !language.is_empty() {
+                        } else if !language.is_empty() && language != "und" {
                             language.to_string()
                         } else {
                             String::new()

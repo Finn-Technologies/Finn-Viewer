@@ -8,7 +8,9 @@ mod content;
 mod document;
 mod engine;
 mod image_edit;
+mod menu_export;
 mod pdf_export;
+mod reader;
 mod video;
 mod view_math;
 
