@@ -5,10 +5,14 @@ Standalone FinnOS glass image viewer built on `finn-ui` (`GlassWindow`, `WindowC
 ## Features
 
 - `900×600` edge-to-edge `GlassWindow` (`r=12`) with floating frosted top bar and floating bottom HUD pill
-- Pure-Rust in-process decoding for SVG, SVGZ, PNG, JPEG, WebP, and GIF via `finn_ui::media` (zero `glycin` subprocesses)
-- Spring-animated zoom (`Fit`, `100%`, `−`, `+`, mouse wheel), drag-to-pan, 90° rotation left/right, and toggleable Info card
+- Pure-Rust in-process decoding for SVG, SVGZ, PNG, JPEG, WebP, GIF, BMP, and TIFF via `finn_ui::media` (zero `glycin` subprocesses)
+- Spring-animated zoom (`Fit`, `100%`, `−`, `+`, mouse wheel), drag-to-pan, 90° rotation left/right, horizontal/vertical flip, reset view, and toggleable Info card with metadata and quick actions
+- Slideshow for image folders (4 seconds per sibling, fullscreen, Space pauses, Escape stops)
+- Copy image to clipboard and keyboard shortcuts for zoom, fit, rotation, flips, info and fullscreen
 - Automatic directory sibling discovery for Prev/Next image browsing
-- Honest notice state for PDFs and unsupported formats (no fake rendering)
+- Document engine bridge: PDF and Word/ODT/RTF, xlsx/ods, pptx/ppt pages rendered through `finn-doc-engine` with the existing Rust CraftLibs stack (display-only Office, full PDF working-copy tools: annotations, pages, forms, metadata, watermark, redaction, compress, protected copy, extract/merge, undo/redo, save copy)
+- Native Rust readers for text, Markdown, HTML, CSV/TSV and EPUB; image editing filters, crop, paint and export; drag-and-drop open; search, text selection and printing
+- Migration plan and remaining gaps: see [MIGRATION.md](MIGRATION.md)
 
 ## Build & Test
 
