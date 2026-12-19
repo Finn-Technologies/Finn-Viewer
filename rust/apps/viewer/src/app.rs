@@ -2533,6 +2533,12 @@ fn tool_button(label: &str, tip: &str) -> Button {
     button
 }
 
+fn round_tool_button(label: &str, tip: &str) -> Button {
+    let button = tool_button(label, tip);
+    button.style_context().add_class("viewer-round-btn");
+    button
+}
+
 fn section_label(text: &str) -> Label {
     let label = Label::new(Some(text));
     label.set_xalign(0.0);
@@ -5462,9 +5468,14 @@ fn install_css(window: &gtk::Window) {
 .viewer-pill-group .viewer-btn {{
     min-height: 26px;
     min-width: 26px;
-    padding: 0 8px;
+    padding: 0 6px;
+    font-size: 12px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     color: #F2F4F8;
 }}
+.viewer-pill-group .viewer-btn:hover {{ background-color: rgba(255, 255, 255, 0.18); }}
 .viewer-pill-label {{ font-size: 12px; color: #9EA6B5; padding: 0 4px; }}
 .viewer-btn {{
     background: transparent;
@@ -5577,14 +5588,14 @@ fn install_css(window: &gtk::Window) {
 }}
 .viewer-video-dock label {{ color: #E6EDF5; font-size: 12px; }}
 .viewer-dock-btn {{
-    background: transparent;
+    background-color: rgba(255, 255, 255, 0.08);
     background-image: none;
     border: none;
     box-shadow: none;
     outline: none;
-    border-radius: 6px;
-    min-height: 32px;
-    min-width: 32px;
+    border-radius: 999px;
+    min-height: 30px;
+    min-width: 30px;
     padding: 0 8px;
     color: #F2F4F8;
 }}
@@ -5645,12 +5656,24 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
     background-color: rgba(255, 255, 255, 0.96);
     border: 1px solid rgba(0, 0, 0, 0.08);
     border-radius: 999px;
-    padding: 7px 10px;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+    padding: 4px 6px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
 }}
-.viewer-reader-label {{ font-size: 12px; font-weight: 600; color: #0F141A; min-width: 120px; }}
-.viewer-reader-progress trough {{ background-color: #E3E7EE; border-radius: 999px; min-height: 4px; border: none; }}
-.viewer-reader-progress progress {{ background-color: #007BFF; border-radius: 999px; min-height: 4px; }}
+.viewer-reader-bar .viewer-btn {{
+    min-height: 26px;
+    min-width: 26px;
+    padding: 0 6px;
+    font-size: 12px;
+    border-radius: 999px;
+    background-color: #D3E0F2;
+    border: 1px solid #B5C6DD;
+    color: #0F141A;
+    font-weight: 600;
+}}
+.viewer-reader-bar .viewer-btn:hover {{ background-color: #C3D4EB; }}
+.viewer-reader-label {{ font-size: 11px; font-weight: 600; color: #0F141A; padding: 0 2px; }}
+.viewer-reader-progress trough {{ background-color: #E3E7EE; border-radius: 999px; min-height: 3px; border: none; }}
+.viewer-reader-progress progress {{ background-color: #007BFF; border-radius: 999px; min-height: 3px; }}
 .viewer-present-bar {{
     background-color: rgba(16, 19, 27, 0.86);
     border: 1px solid rgba(255, 255, 255, 0.14);
@@ -5659,13 +5682,14 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
 }}
 .viewer-present-bar .viewer-btn {{
-    background: transparent;
+    background-color: rgba(255, 255, 255, 0.10);
     background-image: none;
     border: none;
+    border-radius: 999px;
     box-shadow: none;
     color: #F2F4F8;
-    min-height: 30px;
-    min-width: 30px;
+    min-height: 26px;
+    min-width: 26px;
     padding: 0 8px;
 }}
 .viewer-present-bar .viewer-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
@@ -5678,6 +5702,29 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
 .viewer-tools .viewer-btn.active {{ background-color: rgba(0, 123, 255, 0.28); border-color: #007BFF; color: #DCEBFF; }}
 .viewer-rail-scroll scrollbar slider {{ background-color: rgba(255, 255, 255, 0.20); min-width: 6px; border-radius: 3px; min-height: 24px; }}
 .viewer-rail-scroll scrollbar trough {{ background-color: transparent; }}
+
+.viewer-round-btn {{
+    border-radius: 999px;
+    min-height: 26px;
+    min-width: 26px;
+    padding: 0 6px;
+    font-weight: 600;
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #F2F4F8;
+}}
+.viewer-round-btn:hover {{ background-color: rgba(255, 255, 255, 0.18); }}
+.viewer-reader-bar .viewer-round-btn {{
+    background-color: #D3E0F2;
+    border: 1px solid #B5C6DD;
+    color: #0F141A;
+}}
+.viewer-reader-bar .viewer-round-btn:hover {{ background-color: #C3D4EB; }}
+.viewer-present-bar .viewer-round-btn {{
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #F2F4F8;
+}}
 "#
             )
         } else {
@@ -5727,9 +5774,15 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
 .viewer-pill-group .viewer-btn {{
     min-height: 26px;
     min-width: 26px;
-    padding: 0 8px;
+    padding: 0 6px;
+    font-size: 12px;
+    border-radius: 999px;
+    background-color: #D3E0F2;
+    border: 1px solid #B5C6DD;
     color: #0F141A;
+    font-weight: 600;
 }}
+.viewer-pill-group .viewer-btn:hover {{ background-color: #C3D4EB; }}
 .viewer-pill-label {{ font-size: 12px; color: #525866; padding: 0 4px; }}
 .viewer-btn {{
     background: transparent;
@@ -5842,14 +5895,14 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
 }}
 .viewer-video-dock label {{ color: #E6EDF5; font-size: 12px; }}
 .viewer-dock-btn {{
-    background: transparent;
+    background-color: rgba(255, 255, 255, 0.08);
     background-image: none;
     border: none;
     box-shadow: none;
     outline: none;
-    border-radius: 6px;
-    min-height: 32px;
-    min-width: 32px;
+    border-radius: 999px;
+    min-height: 30px;
+    min-width: 30px;
     padding: 0 8px;
     color: #F2F4F8;
 }}
@@ -5908,12 +5961,24 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
     background-color: rgba(255, 255, 255, 0.96);
     border: 1px solid rgba(0, 0, 0, 0.08);
     border-radius: 999px;
-    padding: 7px 10px;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+    padding: 4px 6px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
 }}
-.viewer-reader-label {{ font-size: 12px; font-weight: 600; color: #0F141A; min-width: 120px; }}
-.viewer-reader-progress trough {{ background-color: #E3E7EE; border-radius: 999px; min-height: 4px; border: none; }}
-.viewer-reader-progress progress {{ background-color: #007BFF; border-radius: 999px; min-height: 4px; }}
+.viewer-reader-bar .viewer-btn {{
+    min-height: 26px;
+    min-width: 26px;
+    padding: 0 6px;
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 999px;
+    background-color: #D3E0F2;
+    border: 1px solid #B5C6DD;
+    color: #0F141A;
+}}
+.viewer-reader-bar .viewer-btn:hover {{ background-color: #C3D4EB; }}
+.viewer-reader-label {{ font-size: 11px; font-weight: 600; color: #0F141A; padding: 0 2px; }}
+.viewer-reader-progress trough {{ background-color: #E3E7EE; border-radius: 999px; min-height: 3px; border: none; }}
+.viewer-reader-progress progress {{ background-color: #007BFF; border-radius: 999px; min-height: 3px; }}
 .viewer-present-bar {{
     background-color: rgba(16, 19, 27, 0.86);
     border: 1px solid rgba(255, 255, 255, 0.14);
@@ -5922,13 +5987,14 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
 }}
 .viewer-present-bar .viewer-btn {{
-    background: transparent;
+    background-color: rgba(255, 255, 255, 0.10);
     background-image: none;
     border: none;
+    border-radius: 999px;
     box-shadow: none;
     color: #F2F4F8;
-    min-height: 30px;
-    min-width: 30px;
+    min-height: 26px;
+    min-width: 26px;
     padding: 0 8px;
 }}
 .viewer-present-bar .viewer-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
@@ -5941,6 +6007,23 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
 .viewer-tools .viewer-btn.active {{ background-color: #EEF3FF; border-color: #007BFF; color: #0056B3; }}
 .viewer-rail-scroll scrollbar slider {{ background-color: rgba(0, 0, 0, 0.18); min-width: 6px; border-radius: 3px; min-height: 24px; }}
 .viewer-rail-scroll scrollbar trough {{ background-color: transparent; }}
+
+.viewer-round-btn {{
+    border-radius: 999px;
+    min-height: 26px;
+    min-width: 26px;
+    padding: 0 6px;
+    font-weight: 600;
+    background-color: #D3E0F2;
+    border: 1px solid #B5C6DD;
+    color: #0F141A;
+}}
+.viewer-round-btn:hover {{ background-color: #C3D4EB; }}
+.viewer-present-bar .viewer-round-btn {{
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #F2F4F8;
+}}
 "#
             )
         }
@@ -5951,7 +6034,7 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
         gtk::StyleContext::add_provider_for_screen(
             &screen,
             &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
         );
     }
     preferences::subscribe_widget(window, move |_, pref| {
@@ -5987,12 +6070,12 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let filename_lbl = Label::new(Some("Viewer"));
     filename_lbl.set_xalign(0.0);
     filename_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    filename_lbl.set_max_width_chars(20);
+    filename_lbl.set_max_width_chars(22);
     style(&filename_lbl, "viewer-title");
     let dims_lbl = Label::new(Some("Open a document"));
     dims_lbl.set_xalign(0.0);
     dims_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    dims_lbl.set_max_width_chars(22);
+    dims_lbl.set_max_width_chars(40);
     style(&dims_lbl, "viewer-dims");
     title_col.pack_start(&filename_lbl, false, false, 0);
     title_col.pack_start(&dims_lbl, false, false, 0);
@@ -6006,9 +6089,9 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
 
     let nav_pill = Box::new(Orientation::Horizontal, 2);
     style(&nav_pill, "viewer-pill-group");
-    let prev_btn = tool_button("‹", "Previous image, page or chapter (Left)");
-    let rot_l_btn = tool_button("↺", "Rotate left (Shift+R)");
-    let rot_r_btn = tool_button("↻", "Rotate right (R)");
+    let prev_btn = round_tool_button("‹", "Previous image, page or chapter (Left)");
+    let rot_l_btn = round_tool_button("↺", "Rotate left (Shift+R)");
+    let rot_r_btn = round_tool_button("↻", "Rotate right (R)");
     let page_entry = Entry::new();
     page_entry.set_width_chars(3);
     page_entry.set_max_width_chars(4);
@@ -6018,8 +6101,8 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     page_entry.set_tooltip_text(Some("Jump to page"));
     let page_total = Label::new(Some("of 0"));
     page_total.style_context().add_class("viewer-pill-label");
-    let next_btn = tool_button("›", "Next image, page or chapter (Right)");
-    let two_page_btn = tool_button("2P", "Toggle two-page book view");
+    let next_btn = round_tool_button("›", "Next image, page or chapter (Right)");
+    let two_page_btn = round_tool_button("2P", "Toggle two-page book view");
     for w in [&prev_btn, &rot_l_btn, &rot_r_btn] {
         nav_pill.pack_start(w, false, false, 0);
     }
@@ -6030,10 +6113,10 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
 
     let zoom_pill = Box::new(Orientation::Horizontal, 2);
     style(&zoom_pill, "viewer-pill-group");
-    let zoom_out_btn = tool_button("−", "Zoom out (-)");
-    let zoom_lbl = tool_button("100%", "Actual size (0)");
-    let zoom_in_btn = tool_button("+", "Zoom in (+)");
-    let fit_btn = tool_button("Fit", "Fit to window or page (F)");
+    let zoom_out_btn = round_tool_button("−", "Zoom out (-)");
+    let zoom_lbl = round_tool_button("100%", "Actual size (0)");
+    let zoom_in_btn = round_tool_button("+", "Zoom in (+)");
+    let fit_btn = round_tool_button("Fit", "Fit to window or page (F)");
     for w in [&zoom_out_btn, &zoom_lbl, &zoom_in_btn, &fit_btn] {
         zoom_pill.pack_start(w, false, false, 0);
     }
@@ -6137,25 +6220,25 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     hide_initially(&reader_area);
     overlay.add_overlay(&reader_area);
 
-    let reader_bar = Box::new(Orientation::Horizontal, 8);
+    let reader_bar = Box::new(Orientation::Horizontal, 4);
     reader_bar.set_halign(Align::Center);
     reader_bar.set_valign(Align::End);
-    reader_bar.set_margin_bottom(20);
+    reader_bar.set_margin_bottom(14);
     reader_bar.style_context().add_class("viewer-reader-bar");
-    let reader_prev = tool_button("‹", "Previous pages (Left)");
+    let reader_prev = round_tool_button("‹", "Previous pages (Left)");
     let reader_label = Label::new(Some("Pages 1–2 of 1"));
     reader_label.style_context().add_class("viewer-reader-label");
     let reader_progress = gtk::ProgressBar::new();
-    reader_progress.set_size_request(120, 4);
+    reader_progress.set_size_request(72, 3);
     reader_progress.set_valign(Align::Center);
     reader_progress.style_context().add_class("viewer-reader-progress");
-    let reader_next = tool_button("›", "Next pages (Right)");
-    let reader_aa = tool_button("Aa", "Reading settings");
+    let reader_next = round_tool_button("›", "Next pages (Right)");
+    let reader_aa = round_tool_button("Aa", "Reading settings");
     reader_bar.pack_start(&reader_prev, false, false, 0);
-    reader_bar.pack_start(&reader_label, false, false, 2);
-    reader_bar.pack_start(&reader_progress, false, false, 4);
+    reader_bar.pack_start(&reader_label, false, false, 0);
+    reader_bar.pack_start(&reader_progress, false, false, 2);
     reader_bar.pack_start(&reader_next, false, false, 0);
-    reader_bar.pack_start(&reader_aa, false, false, 4);
+    reader_bar.pack_start(&reader_aa, false, false, 2);
     hide_initially(&reader_bar);
     overlay.add_overlay(&reader_bar);
 
@@ -6371,11 +6454,11 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     present_bar.set_valign(Align::End);
     present_bar.set_margin_bottom(24);
     present_bar.style_context().add_class("viewer-present-bar");
-    let present_prev = tool_button("‹", "Previous slide (Left)");
+    let present_prev = round_tool_button("‹", "Previous slide (Left)");
     let present_label = Label::new(Some("1 / 1"));
     present_label.style_context().add_class("viewer-present-label");
-    let present_next = tool_button("›", "Next slide (Right or Space)");
-    let present_exit = tool_button("Exit", "Exit presentation (Esc)");
+    let present_next = round_tool_button("›", "Next slide (Right or Space)");
+    let present_exit = round_tool_button("Exit", "Exit presentation (Esc)");
     present_bar.pack_start(&present_prev, false, false, 0);
     present_bar.pack_start(&present_label, false, false, 4);
     present_bar.pack_start(&present_next, false, false, 0);
@@ -7441,9 +7524,9 @@ impl AppState {
         self.reader_progress.set_fraction(fraction);
         let kind = self.data.kind.get();
         if kind == DocumentKind::Epub {
-            self.dims_lbl.set_text(&format!("EPUB · Reader Mode · {label}"));
+            self.dims_lbl.set_text(&format!("EPUB · {label}"));
         } else if kind.is_text_like() {
-            self.dims_lbl.set_text(&format!("{} · Reader Mode · {label}", kind.label()));
+            self.dims_lbl.set_text(&format!("{} · {label}", kind.label()));
         }
     }
 
