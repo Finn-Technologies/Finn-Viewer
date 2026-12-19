@@ -34,13 +34,13 @@ impl DocumentKind {
             "pdf" => Self::Pdf,
             "docx" | "docm" | "doc" | "odt" | "rtf" => Self::Word,
             "xlsx" | "xlsm" | "ods" => Self::Sheet,
-            "pptx" | "ppt" | "pot" | "pps" => Self::Slides,
+            "pptx" | "pptm" | "ppt" | "pot" | "potx" | "potm" | "pps" | "ppsx" | "ppsm" | "odp" | "fodp" => Self::Slides,
             "txt" | "log" => Self::Text,
             "md" | "markdown" => Self::Markdown,
             "html" | "htm" => Self::Html,
             "csv" | "tsv" => Self::Csv,
             "epub" => Self::Epub,
-            "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ogv" => Self::Video,
+            "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ogv" | "wmv" | "flv" | "3gp" | "ts" | "mts" | "m2ts" | "mpg" | "mpeg" => Self::Video,
             _ => Self::Unsupported,
         }
     }

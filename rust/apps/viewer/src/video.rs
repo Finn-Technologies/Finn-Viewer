@@ -444,7 +444,7 @@ impl VideoPlayer {
         self.stop_children();
         self.current_start.set(start);
         *self.shared.time.lock().unwrap_or_else(|e| e.into_inner()) = start;
-        let decode_w = 640u32.max(320);
+        let decode_w = 960u32.max(320);
         let aspect = if self.info.width > 0 {
             f64::from(self.info.height) / f64::from(self.info.width)
         } else {

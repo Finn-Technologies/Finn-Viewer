@@ -38,7 +38,19 @@ fn temp_context() -> Option<(cairo::ImageSurface, cairo::Context)> {
     Some((surface, context))
 }
 
-fn wrap_text(cr: &cairo::Context, text: &str, width: f64) -> Vec<String> {
+fn measure_text(cr: &cairo::Context, text: &str, font_size: f64) -> f64 {
+    let measured = cr
+        .text_extents(text)
+        .map(|extents| extents.width())
+        .unwrap_or(0.0);
+    if measured.is_finite() && measured > 0.1 {
+        measured
+    } else {
+        text.chars().count() as f64 * font_size * 0.56
+    }
+}
+
+fn wrap_text(cr: &cairo::Context, text: &str, width: f64, font_size: f64) -> Vec<String> {
     let mut lines = Vec::new();
     for paragraph in text.replace('\r', "").split('\n') {
         let paragraph = paragraph.trim_end();
@@ -53,10 +65,7 @@ fn wrap_text(cr: &cairo::Context, text: &str, width: f64) -> Vec<String> {
             } else {
                 format!("{current} {word}")
             };
-            let measured = cr
-                .text_extents(&candidate)
-                .map(|extents| extents.width())
-                .unwrap_or(0.0);
+            let measured = measure_text(cr, &candidate, font_size);
             if measured > width && !current.is_empty() {
                 lines.push(std::mem::take(&mut current));
                 current = word.to_string();
@@ -64,10 +73,7 @@ fn wrap_text(cr: &cairo::Context, text: &str, width: f64) -> Vec<String> {
                 let mut piece = String::new();
                 for ch in word.chars() {
                     piece.push(ch);
-                    let width_piece = cr
-                        .text_extents(&piece)
-                        .map(|extents| extents.width())
-                        .unwrap_or(0.0);
+                    let width_piece = measure_text(cr, &piece, font_size);
                     if width_piece > width && piece.chars().count() > 1 {
                         piece.pop();
                         lines.push(std::mem::take(&mut piece));
@@ -101,12 +107,12 @@ pub fn build_pages(
         return vec![vec![text.to_string()]];
     };
     cr.select_font_face(
-        "Fixel Display",
+        "Sans",
         cairo::FontSlant::Normal,
         cairo::FontWeight::Normal,
     );
     cr.set_font_size(font_size);
-    let mut lines = wrap_text(&cr, text, inner_w);
+    let mut lines = wrap_text(&cr, text, inner_w, font_size);
     while lines.last().map(|line| line.is_empty()).unwrap_or(false) {
         lines.pop();
     }
@@ -415,4 +421,104 @@ mod tests {
         let joined: String = pages.iter().flatten().cloned().collect::<Vec<_>>().join(" ");
         assert!(joined.contains("quiet coast"));
     }
+}
+
+pub fn draw_book_transition(
+    cr: &cairo::Context,
+    w: f64,
+    h: f64,
+    pages: &[Vec<String>],
+    title: &str,
+    from_page: usize,
+    to_page: usize,
+    progress: f64,
+    style: &BookStyle,
+) {
+    let t = progress.clamp(0.0, 1.0);
+    let left = pages.get(from_page).cloned().unwrap_or_default();
+    let right = pages.get(to_page + 1).cloned().unwrap_or_default();
+    let base = vec![left, right];
+    draw_book(cr, w, h, &base, title, 0, style);
+    if t <= 0.0 || t >= 1.0 {
+        return;
+    }
+    let (px, py, pw, ph) = book_geometry(w, h);
+    let center = px + pw;
+    let angle = t * std::f64::consts::PI;
+    let cos = angle.cos();
+    let (paper, paper_text, paper_muted) = paper_colors(style);
+    let (leaf, leaf_x, leaf_w, folio, first_page) = if t <= 0.5 {
+        let width = (pw * cos.max(0.0)).max(0.0);
+        (
+            pages.get(from_page + 1).cloned().unwrap_or_default(),
+            center,
+            width,
+            from_page + 2,
+            false,
+        )
+    } else {
+        let width = (pw * (-cos).max(0.0)).max(0.0);
+        (
+            pages.get(to_page).cloned().unwrap_or_default(),
+            center - width,
+            width,
+            to_page + 1,
+            to_page == 0,
+        )
+    };
+    if leaf_w <= 1.0 {
+        return;
+    }
+    cr.save().ok();
+    cr.rectangle(leaf_x, py, leaf_w, ph);
+    cr.clip();
+    cr.translate(leaf_x, py);
+    cr.scale(leaf_w / pw, 1.0);
+    set_color(cr, paper.0, paper.1, paper.2, 1.0);
+    cr.rectangle(0.0, 0.0, pw, ph);
+    let _ = cr.fill();
+    draw_page_text(
+        cr,
+        0.0,
+        0.0,
+        pw,
+        ph,
+        &leaf,
+        title,
+        folio,
+        style,
+        paper_text,
+        paper_muted,
+        first_page,
+    );
+    cr.restore().ok();
+
+    // Curved page shading across the turning leaf and a soft shadow at the spine.
+    let shade = if t <= 0.5 {
+        cairo::LinearGradient::new(center, 0.0, center + leaf_w, 0.0)
+    } else {
+        cairo::LinearGradient::new(leaf_x, 0.0, center, 0.0)
+    };
+    let dark = if style.dark_theme { 0.34 } else { 0.20 };
+    let peak = (angle.sin().abs()).clamp(0.0, 1.0);
+    if t <= 0.5 {
+        shade.add_color_stop_rgba(0.0, 0.05, 0.04, 0.03, dark * peak);
+        shade.add_color_stop_rgba(0.55, 0.05, 0.04, 0.03, dark * 0.25 * peak);
+        shade.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.10 * peak);
+    } else {
+        shade.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.10 * peak);
+        shade.add_color_stop_rgba(0.45, 0.05, 0.04, 0.03, dark * 0.25 * peak);
+        shade.add_color_stop_rgba(1.0, 0.05, 0.04, 0.03, dark * peak);
+    }
+    let _ = cr.set_source(&shade);
+    cr.rectangle(leaf_x, py, leaf_w, ph);
+    let _ = cr.fill();
+    set_color(cr, 30, 28, 25, 0.28 * peak);
+    let edge_x = if t <= 0.5 { leaf_x + leaf_w } else { leaf_x };
+    cr.rectangle(edge_x - 0.6, py, 1.2, ph);
+    let _ = cr.fill();
+    // Spine crease stays visible above the leaf.
+    set_color(cr, 40, 33, 26, 0.30);
+    cr.rectangle(center - 0.6, py, 1.2, ph);
+    let _ = cr.fill();
 }

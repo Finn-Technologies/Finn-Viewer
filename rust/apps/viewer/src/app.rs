@@ -210,13 +210,17 @@ struct ViewerData {
     reader_title: RefCell<String>,
     reader_pages: RefCell<Vec<Vec<String>>>,
     reader_page: Cell<usize>,
+    reader_flip_active: Cell<bool>,
+    reader_flip_progress: Cell<f64>,
+    reader_flip_from: Cell<usize>,
+    reader_flip_to: Cell<usize>,
+    reader_flip_timer: RefCell<Option<glib::SourceId>>,
+    local_slides: Cell<bool>,
     presentation_active: Cell<bool>,
     presentation_was_fullscreen: Cell<bool>,
     presentation_was_two_page: Cell<bool>,
-    presentation_alpha: Cell<f64>,
-    presentation_shift: Cell<f64>,
-    presentation_prev: RefCell<Option<gtk::gdk_pixbuf::Pixbuf>>,
-    presentation_anim: RefCell<Option<glib::SourceId>>,
+    present_controls_visible: Cell<bool>,
+    present_controls_timer: RefCell<Option<glib::SourceId>>,
     video_seeking: Cell<bool>,
 }
 
@@ -317,13 +321,17 @@ impl Default for ViewerData {
             reader_title: RefCell::new(String::new()),
             reader_pages: RefCell::new(Vec::new()),
             reader_page: Cell::new(0),
+            reader_flip_active: Cell::new(false),
+            reader_flip_progress: Cell::new(1.0),
+            reader_flip_from: Cell::new(0),
+            reader_flip_to: Cell::new(0),
+            reader_flip_timer: RefCell::new(None),
+            local_slides: Cell::new(false),
             presentation_active: Cell::new(false),
             presentation_was_fullscreen: Cell::new(false),
             presentation_was_two_page: Cell::new(false),
-            presentation_alpha: Cell::new(1.0),
-            presentation_shift: Cell::new(0.0),
-            presentation_prev: RefCell::new(None),
-            presentation_anim: RefCell::new(None),
+            present_controls_visible: Cell::new(false),
+            present_controls_timer: RefCell::new(None),
             video_seeking: Cell::new(false),
         }
     }
@@ -381,9 +389,6 @@ struct AppState {
     text_scroll: ScrolledWindow,
     text_view: TextView,
     reader_area: DrawingArea,
-    reader_bar: Box,
-    reader_label: Label,
-    reader_progress: gtk::ProgressBar,
     csv_scroll: ScrolledWindow,
     csv_tree: TreeView,
     search_bar: Box,
@@ -409,12 +414,14 @@ struct AppState {
     video_audio_btn: Button,
     video_sub_btn: Button,
     overflow_btn: Button,
-    overflow_menu: gtk::Menu,
     _menu_export: Option<Rc<crate::menu_export::MenuExport>>,
     top_eb: gtk::EventBox,
     present_btn: Button,
     present_bar: Box,
     present_label: Label,
+    present_prev_btn: Button,
+    present_next_btn: Button,
+    reading_btn: Button,
     nav_pill: Box,
     zoom_pill: Box,
     left_title_box: Box,
@@ -833,20 +840,10 @@ impl AppState {
         if target == current {
             return;
         }
-        let previous = self
-            .data
-            .page_images
-            .borrow()
-            .iter()
-            .find(|(page, _)| *page == current)
-            .map(|(_, pixbuf)| pixbuf.clone());
-        *self.data.presentation_prev.borrow_mut() = previous;
         self.data.current_page.set(target);
-        self.data.presentation_shift.set(if target > current { 36.0 } else { -36.0 });
-        self.data.presentation_alpha.set(0.0);
         self.render_engine_pages();
         self.update_present_label();
-        self.start_presentation_anim();
+        self.show_presentation_controls();
     }
 
     fn presentation_go(&self, index: usize) {
@@ -867,28 +864,44 @@ impl AppState {
         self.present_label.set_text(&format!("{} / {}", page + 1, count));
     }
 
-    fn start_presentation_anim(&self) {
-        if let Some(id) = self.data.presentation_anim.borrow_mut().take() {
-            id.remove();
+    fn hide_presentation_controls(&self) {
+        self.data.present_controls_visible.set(false);
+        self.present_bar.set_visible(false);
+        self.present_prev_btn.set_visible(false);
+        self.present_next_btn.set_visible(false);
+    }
+
+    fn show_presentation_controls(&self) {
+        if !self.data.presentation_active.get() {
+            return;
         }
-        self.data.presentation_alpha.set(0.0);
+        self.data.present_controls_visible.set(true);
+        reveal(&self.present_bar);
+        reveal(&self.present_prev_btn);
+        reveal(&self.present_next_btn);
+        if let Some(id) = self.data.present_controls_timer.borrow_mut().take() {
+            let _ = id.remove();
+        }
         let st = self.clone();
-        let id = glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-            if !st.data.presentation_active.get() {
-                return glib::ControlFlow::Break;
+        let id = glib::timeout_add_local(std::time::Duration::from_millis(2600), move || {
+            if st.data.presentation_active.get() {
+                st.hide_presentation_controls();
             }
-            let next = (st.data.presentation_alpha.get() + 0.085).min(1.0);
-            st.data.presentation_alpha.set(next);
-            st.canvas.queue_draw();
-            if next >= 1.0 {
-                *st.data.presentation_prev.borrow_mut() = None;
-                *st.data.presentation_anim.borrow_mut() = None;
-                glib::ControlFlow::Break
-            } else {
-                glib::ControlFlow::Continue
-            }
+            *st.data.present_controls_timer.borrow_mut() = None;
+            glib::ControlFlow::Break
         });
-        *self.data.presentation_anim.borrow_mut() = Some(id);
+        *self.data.present_controls_timer.borrow_mut() = Some(id);
+    }
+
+    fn toggle_presentation_controls(&self) {
+        if self.data.present_controls_visible.get() {
+            if let Some(id) = self.data.present_controls_timer.borrow_mut().take() {
+                let _ = id.remove();
+            }
+            self.hide_presentation_controls();
+        } else {
+            self.show_presentation_controls();
+        }
     }
 
     fn start_presentation(&self) {
@@ -902,14 +915,11 @@ impl AppState {
         self.data.presentation_was_two_page.set(self.data.two_page.get());
         self.data.two_page.set(false);
         self.data.presentation_active.set(true);
-        self.data.presentation_alpha.set(1.0);
-        self.data.presentation_shift.set(0.0);
-        *self.data.presentation_prev.borrow_mut() = None;
         self.set_fullscreen(true);
         self.update_nav_controls();
-        reveal(&self.present_bar);
         self.update_present_label();
         self.render_engine_pages();
+        self.show_presentation_controls();
         self.canvas.queue_draw();
     }
 
@@ -918,13 +928,10 @@ impl AppState {
             return;
         }
         self.data.presentation_active.set(false);
-        if let Some(id) = self.data.presentation_anim.borrow_mut().take() {
-            id.remove();
+        if let Some(id) = self.data.present_controls_timer.borrow_mut().take() {
+            let _ = id.remove();
         }
-        *self.data.presentation_prev.borrow_mut() = None;
-        self.data.presentation_alpha.set(1.0);
-        self.data.presentation_shift.set(0.0);
-        self.present_bar.set_visible(false);
+        self.hide_presentation_controls();
         self.top_eb.set_visible(true);
         self.data.two_page.set(self.data.presentation_was_two_page.get());
         if !self.data.presentation_was_fullscreen.get() {
@@ -1057,8 +1064,19 @@ impl AppState {
             DocumentKind::Image => self.load_image(&path),
             DocumentKind::Pdf
             | DocumentKind::Word
-            | DocumentKind::Sheet
-            | DocumentKind::Slides => self.open_engine_document(&path, kind),
+            | DocumentKind::Sheet => self.open_engine_document(&path, kind),
+            DocumentKind::Slides => {
+                let ext = path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if ext == "odp" || ext == "fodp" {
+                    self.load_odp_document(&path);
+                } else {
+                    self.open_engine_document(&path, kind);
+                }
+            }
             DocumentKind::Text | DocumentKind::Markdown | DocumentKind::Html => {
                 self.load_text_document(&path, kind)
             }
@@ -1108,6 +1126,7 @@ impl AppState {
         self.data.undo_available.set(false);
         self.data.redo_available.set(false);
         self.data.read_only.set(false);
+        self.data.local_slides.set(false);
         self.data.pdf_tool.set(PdfTool::Select);
         self.data.drag_start.set(None);
         self.data.drag_current.set(None);
@@ -1129,7 +1148,7 @@ impl AppState {
         self.text_view.buffer().expect("text view buffer").set_text("");
         self.text_scroll.set_visible(false);
         self.reader_area.set_visible(false);
-        self.reader_bar.set_visible(false);
+        self.stop_reader_flip();
         *self.data.reader_text.borrow_mut() = String::new();
         *self.data.reader_title.borrow_mut() = String::new();
         self.data.reader_pages.borrow_mut().clear();
@@ -1192,6 +1211,41 @@ impl AppState {
                     "Cannot display this image",
                     &format!("{error}\n\nSupported image formats: PNG, JPEG, WebP, GIF, BMP, TIFF, SVG, SVGZ."),
                 );
+            }
+        }
+    }
+
+    fn load_odp_document(&self, path: &Path) {
+        match crate::odp::load(path) {
+            Ok(deck) => {
+                let slides = crate::odp::render_slides(&deck);
+                if slides.is_empty() {
+                    self.show_notice("Cannot open this presentation", "No slide could be rendered.");
+                    return;
+                }
+                let count = slides.len();
+                *self.data.pages.borrow_mut() = (0..count)
+                    .map(|_| crate::engine::PageSize {
+                        width: 960.0,
+                        height: 960.0 / deck.aspect.clamp(1.1, 2.4),
+                    })
+                    .collect();
+                *self.data.page_images.borrow_mut() = slides.into_iter().enumerate().collect();
+                self.data.current_page.set(0);
+                self.data.two_page.set(false);
+                self.data.doc_zoom.set(1.0);
+                self.data.read_only.set(true);
+                self.data.local_slides.set(true);
+                self.canvas.set_visible(true);
+                self.hide_notice();
+                self.dims_lbl.set_text("ODP");
+                self.render_engine_pages();
+                self.update_nav_controls();
+                self.canvas.queue_draw();
+            }
+            Err(error) => {
+                self.show_notice("Cannot open this presentation", &error);
+                self.dims_lbl.set_text("Presentation · not opened");
             }
         }
     }
@@ -1415,9 +1469,20 @@ impl AppState {
         if w < 20.0 || h < 20.0 {
             return;
         }
+        if self.data.local_slides.get() {
+            *self.data.page_layouts.borrow_mut() = layout_engine_pages(&self.data, w, h);
+            self.data
+                .doc_render_scale
+                .set(fit_scale_for_pages(&self.data, w, h) * self.data.doc_zoom.get());
+            self.update_nav_controls();
+            self.canvas.queue_draw();
+            return;
+        }
         self.data.render_busy.set(true);
-        let scale = (fit_scale_for_pages(&self.data, w, h) * self.data.doc_zoom.get())
+        let display_scale = (fit_scale_for_pages(&self.data, w, h) * self.data.doc_zoom.get())
             .clamp(0.05, 8.333);
+        let supersample = if self.data.kind.get().is_pdf() { 1.5 } else { 2.0 };
+        let scale = (display_scale * supersample).clamp(0.05, 8.0);
         let indices = page_indices(&self.data);
         let mut images: Vec<(usize, gtk::gdk_pixbuf::Pixbuf)> = Vec::new();
         let mut first_error: Option<String> = None;
@@ -1449,7 +1514,7 @@ impl AppState {
             }
         }
         *self.data.page_images.borrow_mut() = images;
-        self.data.doc_render_scale.set(scale);
+        self.data.doc_render_scale.set(display_scale);
         *self.data.page_layouts.borrow_mut() =
             layout_engine_pages(&self.data, w, h);
         self.update_nav_controls();
@@ -1529,6 +1594,8 @@ impl AppState {
                 self.load_path(path);
                 self.refresh_sidebar();
             }
+        } else if self.reader_book_active() {
+            self.reader_turn(delta * 2);
         } else if self.data.kind.get() == DocumentKind::Epub {
             let count = self.data.chapters.borrow().len();
             if count == 0 {
@@ -2044,7 +2111,6 @@ impl AppState {
             self.stage_next_btn.set_visible(false);
             self.video_dock.set_visible(false);
             self.reader_area.set_visible(false);
-            self.reader_bar.set_visible(false);
             self.text_scroll.set_visible(false);
             self.csv_scroll.set_visible(false);
             self.search_bar.set_visible(false);
@@ -2080,6 +2146,14 @@ impl AppState {
             reveal(&self.stage_next_btn);
         }
         let reader_book = self.reader_book_active();
+        let reader_page_count = self.data.reader_pages.borrow().len().max(1);
+        let reader_page = self.data.reader_page.get().min(reader_page_count.saturating_sub(1));
+        let reader_last_page = (reader_page + 2).min(reader_page_count);
+        let reader_label = if reader_last_page > reader_page + 1 {
+            format!("{}–{} / {}", reader_page + 1, reader_last_page, reader_page_count)
+        } else {
+            format!("{} / {}", reader_page + 1, reader_page_count)
+        };
         let structured_visible = structured && self.data.sidebar_visible.get()
             && !self.data.slideshow_active.get()
             && !reader_book;
@@ -2093,16 +2167,26 @@ impl AppState {
             .set_visible(kind.is_image() && self.data.gallery.borrow().len() > 1);
         self.present_btn.set_visible(kind == DocumentKind::Slides);
         self.edit_btn.set_visible(kind.is_image());
-        let tools_visible = kind.is_pdf() && !self.data.read_only.get() || text_like || kind == DocumentKind::Video;
+        let tools_visible = kind.is_pdf() && !self.data.read_only.get() || kind == DocumentKind::Video;
         self.tools_btn.set_visible(tools_visible);
         if tools_visible {
-            self.tools_btn.set_label(if kind.is_pdf() {
-                "PDF tools"
-            } else if kind == DocumentKind::Video {
-                "Player"
+            self.tools_btn.set_label(if kind.is_pdf() { "PDF tools" } else { "Player" });
+            self.tools_btn.style_context().remove_class("active");
+            if self.data.tools_visible.get() {
+                self.tools_btn.style_context().add_class("active");
+            }
+            self.tools_btn.set_tooltip_text(Some(if kind.is_pdf() {
+                "Show PDF processing tools"
             } else {
-                "Reading"
-            });
+                "Show player settings"
+            }));
+        }
+        self.reading_btn.set_visible(text_like);
+        if text_like {
+            self.reading_btn.style_context().remove_class("active");
+            if self.data.tools_visible.get() {
+                self.reading_btn.style_context().add_class("active");
+            }
         }
         self.find_btn
             .set_visible(paged || kind == DocumentKind::Epub || kind.is_text_like());
@@ -2116,7 +2200,7 @@ impl AppState {
         self.print_btn.set_visible(has_image || paged);
         self.print_btn.set_sensitive(has_image || paged);
         self.info_btn.set_visible(true);
-        let show_nav = has_image || paged || (kind == DocumentKind::Epub && chapters > 0);
+        let show_nav = has_image || paged || reader_book || (kind == DocumentKind::Epub && chapters > 0);
         self.nav_pill.set_visible(show_nav);
         let show_zoom = has_image || paged;
         self.zoom_pill.set_visible(show_zoom);
@@ -2126,15 +2210,23 @@ impl AppState {
         self.fit_btn.set_visible(show_zoom);
         self.rot_l_btn.set_visible(has_image);
         self.rot_r_btn.set_visible(has_image);
-        self.prev_btn.set_visible(has_image || paged || (kind == DocumentKind::Epub && chapters > 0));
-        self.next_btn.set_visible(has_image || paged || (kind == DocumentKind::Epub && chapters > 0));
-        self.page_entry.set_visible(paged && page_count > 0);
-        self.page_total.set_visible(paged && page_count > 0);
-        self.two_page_btn.set_visible(paged && page_count > 1);
+        self.prev_btn.set_visible(has_image || paged || reader_book || (kind == DocumentKind::Epub && chapters > 0));
+        self.next_btn.set_visible(has_image || paged || reader_book || (kind == DocumentKind::Epub && chapters > 0));
+        self.page_entry.set_visible(paged && page_count > 0 && !reader_book);
+        self.page_total.set_visible((paged && page_count > 0 && !reader_book) || reader_book);
+        let two_page_visible = paged && page_count > 1 && kind != DocumentKind::Slides;
+        self.two_page_btn.set_visible(two_page_visible);
+        self.two_page_btn.style_context().remove_class("active");
+        if two_page_visible && self.data.two_page.get() {
+            self.two_page_btn.style_context().add_class("active");
+        }
+        let reader_has_prev = reader_page > 0;
+        let reader_has_next = reader_page + 2 < reader_page_count;
         self.prev_btn.set_sensitive(
             has_image && self.data.gallery.borrow().len() > 1
-                || paged && self.data.current_page.get() > 0
-                || kind == DocumentKind::Epub && self.data.chapter_index.get() > 0,
+                || paged && !reader_book && self.data.current_page.get() > 0
+                || reader_book && reader_has_prev
+                || kind == DocumentKind::Epub && !reader_book && self.data.chapter_index.get() > 0,
         );
         let next_page_ok = if self.data.two_page.get() {
             let current = self.data.current_page.get();
@@ -2145,8 +2237,9 @@ impl AppState {
         };
         self.next_btn.set_sensitive(
             has_image && self.data.gallery.borrow().len() > 1
-                || paged && next_page_ok
-                || kind == DocumentKind::Epub && self.data.chapter_index.get() + 1 < chapters,
+                || paged && !reader_book && next_page_ok
+                || reader_book && reader_has_next
+                || kind == DocumentKind::Epub && !reader_book && self.data.chapter_index.get() + 1 < chapters,
         );
         let label = if has_image {
             let w = f64::from(self.canvas.allocated_width().max(1));
@@ -2158,7 +2251,9 @@ impl AppState {
             String::new()
         };
         self.zoom_lbl.set_label(&label);
-        if paged && page_count > 0 {
+        if reader_book {
+            self.page_total.set_text(&reader_label);
+        } else if paged && page_count > 0 {
             if !self.page_entry.has_focus() {
                 self.page_entry
                     .set_text(&(self.data.current_page.get() + 1).to_string());
@@ -2315,7 +2410,23 @@ impl AppState {
                     if show_thumbs {
                         let page_w = page_sizes.get(page).map(|size| size.width).unwrap_or(612.0);
                         let scale = (176.0 / page_w.max(1.0)).clamp(0.06, 0.5);
-                        let thumb = {
+                        let thumb = if self.data.local_slides.get() {
+                            self.data
+                                .page_images
+                                .borrow()
+                                .iter()
+                                .find(|(index, _)| *index == page)
+                                .and_then(|(_, pixbuf)| {
+                                    let w = f64::from(pixbuf.width().max(1));
+                                    let h = f64::from(pixbuf.height().max(1));
+                                    let target_h = (h * 168.0 / w).round().max(1.0) as i32;
+                                    pixbuf.scale_simple(
+                                        168,
+                                        target_h,
+                                        gtk::gdk_pixbuf::InterpType::Bilinear,
+                                    )
+                                })
+                        } else {
                             let mut engine = self.engine.borrow_mut();
                             engine
                                 .render(page, scale)
@@ -2327,6 +2438,7 @@ impl AppState {
                             None => gtk::Image::from_icon_name(Some("x-office-document"), gtk::IconSize::LargeToolbar),
                         };
                         image.set_halign(Align::Center);
+                        image.set_pixel_size(168);
                         column.pack_start(&image, false, false, 0);
                     }
                     let label = Label::new(Some(&format!("Page {}", page + 1)));
@@ -2371,6 +2483,78 @@ impl AppState {
         self.sidebar_list.show_all();
     }
 
+    fn show_overflow_menu(&self, button: &Button) {
+        let menu = gtk::Menu::new();
+        let st = self.clone();
+        let add = |label: &str, action: &'static str| {
+            let item = gtk::MenuItem::with_label(label);
+            let target = st.clone();
+            item.connect_activate(move |_| run_menu_action(&target, action));
+            item.show();
+            menu.append(&item);
+        };
+        let sep = |menu: &gtk::Menu| {
+            let item = gtk::SeparatorMenuItem::new();
+            item.show();
+            menu.append(&item);
+        };
+        let kind = self.data.kind.get();
+        let has_image = kind.is_image() && self.data.pixbuf.borrow().is_some();
+        let paged = kind.is_paged();
+        let page_count = self.data.pages.borrow().len();
+        let text_like = kind.is_text_like() || kind == DocumentKind::Epub;
+        let pdf_editable = kind.is_pdf() && !self.data.read_only.get();
+        let can_tools = pdf_editable || text_like || kind == DocumentKind::Video;
+        add("Open…", "open");
+        if self.data.tabs.borrow().len() > 1 {
+            add("Close tab", "closetab");
+        }
+        if kind.is_image() || pdf_editable || kind == DocumentKind::Video {
+            add("Save copy / Export…", "save");
+        }
+        if has_image || paged || kind == DocumentKind::Video {
+            add("Print…", "print");
+        }
+        if paged || text_like {
+            sep(&menu);
+            add("Search…", "find");
+        }
+        if can_tools {
+            add("Tools", "tools");
+        }
+        if kind.is_image() {
+            add("Image editing", "edit");
+        }
+        if kind.is_image() && self.data.gallery.borrow().len() > 1 {
+            add("Slideshow", "slideshow");
+        }
+        if kind == DocumentKind::Slides {
+            add("Present slides", "present");
+        }
+        if pdf_editable {
+            add("Undo", "undo");
+            add("Redo", "redo");
+        }
+        if has_image || paged {
+            sep(&menu);
+            add("Fit", "fit");
+            add("Actual size", "actual");
+        }
+        if has_image {
+            add("Rotate left", "rotate-left");
+            add("Rotate right", "rotate-right");
+        }
+        if paged && page_count > 1 && kind != DocumentKind::Slides {
+            add("Two-page spread", "two-page");
+        }
+        sep(&menu);
+        add("Fullscreen", "fullscreen");
+        add("Information", "info");
+        add("About Viewer", "about");
+        menu.show_all();
+        menu.popup_at_widget(button, gdk::Gravity::SouthEast, gdk::Gravity::NorthEast, None);
+    }
+
     fn toggle_sidebar(&self) {
         let visible = !self.data.sidebar_visible.get();
         self.data.sidebar_visible.set(visible);
@@ -2379,7 +2563,7 @@ impl AppState {
             reveal(&self.sidebar_root);
             self.refresh_sidebar();
         }
-        self.sidebar_btn.set_label(if visible { "Hide rail" } else { "Sidebar" });
+        self.update_nav_controls();
         self.canvas.queue_draw();
         if self.data.kind.get().is_paged() {
             self.render_engine_pages();
@@ -2394,7 +2578,7 @@ impl AppState {
             reveal(&self.tools_root);
             self.refresh_tools_panel();
         }
-        self.tools_btn.set_label(if visible { "Hide tools" } else { "Tools" });
+        self.update_nav_controls();
         if self.data.kind.get().is_paged() {
             self.schedule_layout_refresh();
         }
@@ -2536,6 +2720,104 @@ fn tool_button(label: &str, tip: &str) -> Button {
 fn round_tool_button(label: &str, tip: &str) -> Button {
     let button = tool_button(label, tip);
     button.style_context().add_class("viewer-round-btn");
+    button
+}
+
+fn viewer_logo() -> DrawingArea {
+    let area = DrawingArea::new();
+    area.set_size_request(24, 24);
+    area.set_valign(Align::Center);
+    area.style_context().add_class("viewer-app-icon");
+    area.connect_draw(|_, cr| {
+        rounded_rect_path(cr, 1.0, 1.0, 22.0, 22.0, 6.0);
+        cr.set_source_rgb(0.0, 123.0 / 255.0, 1.0);
+        let _ = cr.fill();
+        rounded_rect_path(cr, 6.5, 4.5, 11.0, 15.0, 2.0);
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        let _ = cr.fill();
+        cr.set_source_rgb(0.0, 123.0 / 255.0, 1.0);
+        for y in [8.0, 11.0, 14.0] {
+            rounded_rect_path(cr, 8.5, y, 7.0, 1.5, 0.75);
+            let _ = cr.fill();
+        }
+        glib::Propagation::Proceed
+    });
+    area
+}
+
+fn reading_icon_button() -> Button {
+    let button = Button::new();
+    button.set_relief(gtk::ReliefStyle::None);
+    button.set_focus_on_click(false);
+    button.set_tooltip_text(Some("Reading settings"));
+    button.style_context().add_class("viewer-btn");
+    button.style_context().add_class("viewer-round-btn");
+    button.style_context().add_class("viewer-reading-btn");
+    let area = DrawingArea::new();
+    area.set_size_request(28, 18);
+    area.set_halign(Align::Center);
+    area.set_valign(Align::Center);
+    area.connect_draw(|_, cr| {
+        cr.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Bold);
+        cr.set_font_size(12.0);
+        cr.set_source_rgb(15.0 / 255.0, 20.0 / 255.0, 26.0 / 255.0);
+        if let Ok(extents) = cr.text_extents("Aa") {
+            let x = (28.0 - extents.width()) * 0.5 - extents.x_bearing();
+            let _ = cr.move_to(x, 13.5);
+            let _ = cr.show_text("Aa");
+        }
+        glib::Propagation::Proceed
+    });
+    button.add(&area);
+    button
+}
+
+fn margin_icon_button(mode: &str, tip: &str, active: bool) -> Button {
+    let button = Button::new();
+    button.set_relief(gtk::ReliefStyle::None);
+    button.set_focus_on_click(false);
+    button.set_tooltip_text(Some(tip));
+    button.style_context().add_class("viewer-btn");
+    button.style_context().add_class("viewer-round-btn");
+    button.style_context().add_class("viewer-margin-btn");
+    if active {
+        button.style_context().add_class("active");
+    }
+    let area = DrawingArea::new();
+    area.set_size_request(28, 18);
+    area.set_halign(Align::Center);
+    area.set_valign(Align::Center);
+    let mode = mode.to_string();
+    area.connect_draw(move |_, cr| {
+        let page_x = 5.0;
+        let page_y = 1.5;
+        let page_w = 18.0;
+        let page_h = 15.0;
+        rounded_rect_path(cr, page_x, page_y, page_w, page_h, 2.0);
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgb(0.35, 0.40, 0.47);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+        let margin = match mode.as_str() {
+            "narrow" => 2.2,
+            "wide" => 5.2,
+            _ => 3.6,
+        };
+        cr.set_source_rgba(0.0, 123.0 / 255.0, 1.0, 0.22);
+        cr.rectangle(page_x + 1.0, page_y + 1.0, margin - 0.5, page_h - 2.0);
+        let _ = cr.fill();
+        cr.rectangle(page_x + page_w - margin + 0.5, page_y + 1.0, margin - 0.5, page_h - 2.0);
+        let _ = cr.fill();
+        cr.set_source_rgba(0.22, 0.25, 0.30, 0.55);
+        for row in 0..3 {
+            let y = page_y + 4.0 + row as f64 * 3.4;
+            rounded_rect_path(cr, page_x + margin, y, page_w - margin * 2.0, 1.2, 0.6);
+            let _ = cr.fill();
+        }
+        glib::Propagation::Proceed
+    });
+    button.add(&area);
     button
 }
 
@@ -3094,12 +3376,13 @@ impl AppState {
         self.tools_box.pack_start(&size_slider, false, false, 2);
 
         let margins_row = Box::new(Orientation::Horizontal, 4);
-        for (id, label) in [("narrow", "Narrow"), ("regular", "Regular"), ("wide", "Wide")] {
-            let button = tool_button(label, "Page margin size");
+        for (id, label) in [
+            ("narrow", "Narrow margins"),
+            ("regular", "Regular margins"),
+            ("wide", "Wide margins"),
+        ] {
+            let button = margin_icon_button(id, label, self.data.reading_margins.borrow().as_str() == id);
             button.set_hexpand(true);
-            if self.data.reading_margins.borrow().as_str() == id {
-                button.style_context().add_class("active");
-            }
             let st = self.clone();
             button.connect_clicked(move |_| {
                 *st.data.reading_margins.borrow_mut() = id.to_string();
@@ -4342,44 +4625,20 @@ fn draw_presentation(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData
         .iter()
         .find(|(index, _)| *index == page)
         .map(|(_, pixbuf)| pixbuf.clone());
-    let raw = data.presentation_alpha.get().clamp(0.0, 1.0);
-    let eased = 1.0 - (1.0 - raw).powi(3);
-    let draw_slide = |pixbuf: &gtk::gdk_pixbuf::Pixbuf, alpha: f64, offset: f64, scale_delta: f64| {
+    if let Some(pixbuf) = current {
         let iw = f64::from(pixbuf.width());
         let ih = f64::from(pixbuf.height());
-        if iw <= 0.0 || ih <= 0.0 {
-            return;
+        if iw > 0.0 && ih > 0.0 {
+            let scale = (w / iw).min(h / ih);
+            let x = (w - iw * scale) * 0.5;
+            let y = (h - ih * scale) * 0.5;
+            cr.save().ok();
+            cr.translate(x, y);
+            cr.scale(scale, scale);
+            cr.set_source_pixbuf(&pixbuf, 0.0, 0.0);
+            let _ = cr.paint();
+            cr.restore().ok();
         }
-        let fit = (w / iw).min(h / ih);
-        let scale = fit * (1.0 + scale_delta);
-        let dw = iw * scale;
-        let dh = ih * scale;
-        let x = (w - dw) * 0.5 + offset;
-        let y = (h - dh) * 0.5;
-        cr.save().ok();
-        cr.translate(x, y);
-        cr.scale(scale, scale);
-        cr.set_source_pixbuf(pixbuf, 0.0, 0.0);
-        let _ = cr.paint_with_alpha(alpha);
-        cr.restore().ok();
-    };
-    let previous = data.presentation_prev.borrow().clone();
-    if let Some(prev) = previous.as_ref() {
-        draw_slide(prev, 1.0, -data.presentation_shift.get() * eased * 0.35, 0.0);
-    }
-    if let Some(pixbuf) = current {
-        let alpha = if previous.is_some() { eased } else { 1.0 };
-        let offset = if previous.is_some() {
-            data.presentation_shift.get() * (1.0 - eased)
-        } else {
-            0.0
-        };
-        let scale_delta = if previous.is_some() {
-            -0.018 * (1.0 - eased)
-        } else {
-            0.0
-        };
-        draw_slide(&pixbuf, alpha, offset, scale_delta);
     }
 }
 
@@ -4746,6 +5005,44 @@ fn signature_pad_dialog(parent: &gtk::Window) -> Option<PathBuf> {
 }
 
 impl AppState {
+    fn handle_modifier_scroll(&self, event: &gdk::Event) -> glib::Propagation {
+        let Some(scroll) = event.downcast_ref::<gdk::EventScroll>() else {
+            return glib::Propagation::Proceed;
+        };
+        let state = scroll.state();
+        let alt = state.contains(gdk::ModifierType::MOD1_MASK);
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        if !alt && !ctrl {
+            return glib::Propagation::Proceed;
+        }
+        let up = match scroll.direction() {
+            gdk::ScrollDirection::Up => true,
+            gdk::ScrollDirection::Down => false,
+            gdk::ScrollDirection::Smooth => scroll.delta().1 < 0.0,
+            _ => return glib::Propagation::Proceed,
+        };
+        if alt {
+            self.step_gallery(if up { -1 } else { 1 });
+            return glib::Propagation::Stop;
+        }
+        let factor = if up { 1.12 } else { 1.0 / 1.12 };
+        if self.data.kind.get().is_image() {
+            self.canvas_zoom_at(factor);
+        } else if self.data.kind.get().is_paged() {
+            self.canvas_zoom_at(factor);
+        } else if self.is_reader_kind() {
+            let next = (self.data.reading_scale.get()
+                + if up { 5 } else { -5 })
+            .clamp(70, 200);
+            if next != self.data.reading_scale.get() {
+                self.data.reading_scale.set(next);
+                self.apply_reading_style();
+                self.refresh_tools_panel();
+            }
+        }
+        glib::Propagation::Stop
+    }
+
     fn canvas_zoom_at(&self, factor: f64) {
         if self.data.kind.get().is_image() {
             self.set_image_zoom(self.data.target_zoom.get() * factor);
@@ -5472,7 +5769,7 @@ fn install_css(window: &gtk::Window) {
     font-size: 12px;
     border-radius: 999px;
     background-color: rgba(255, 255, 255, 0.10);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     color: #F2F4F8;
 }}
 .viewer-pill-group .viewer-btn:hover {{ background-color: rgba(255, 255, 255, 0.18); }}
@@ -5694,7 +5991,7 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
 }}
 .viewer-present-bar .viewer-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
 .viewer-present-label {{ color: #F2F4F8; font-size: 12px; font-weight: 600; min-width: 40px; }}
-.viewer-present-btn {{ color: #007BFF; }}
+.viewer-present-btn {{ color: inherit; }}
 .viewer-thumb {{ border-width: 2px; }}
 
 .viewer-tools .viewer-btn {{ background-color: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.10); padding: 4px 8px; }}
@@ -5709,11 +6006,16 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
     min-width: 26px;
     padding: 0 6px;
     font-weight: 600;
-    background-color: rgba(255, 255, 255, 0.14);
-    border: 1px solid rgba(255, 255, 255, 0.16);
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     color: #F2F4F8;
 }}
 .viewer-round-btn:hover {{ background-color: rgba(255, 255, 255, 0.18); }}
+.viewer-round-btn.active {{
+    background-color: rgba(0, 123, 255, 0.38);
+    border-color: #4D9FFF;
+    color: #DCEBFF;
+}}
 .viewer-reader-bar .viewer-round-btn {{
     background-color: #D3E0F2;
     border: 1px solid #B5C6DD;
@@ -5725,6 +6027,40 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
     border: 1px solid rgba(255, 255, 255, 0.12);
     color: #F2F4F8;
 }}
+.viewer-present-corner {{
+    background-color: rgba(16, 19, 27, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #FFFFFF;
+    min-height: 32px;
+    min-width: 32px;
+    padding: 0;
+}}
+.viewer-present-corner:hover {{ background-color: rgba(16, 19, 27, 0.82); }}
+.viewer-tools-btn label {{ color: #0F141A; font-weight: 700; }}
+scrollbar button {{
+    -gtk-icon-source: none;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+}}
+scrollbar.vertical {{
+    -GtkScrollbar-has-backward-stepper: false;
+    -GtkScrollbar-has-forward-stepper: false;
+}}
+scrollbar.horizontal {{
+    -GtkScrollbar-has-backward-stepper: false;
+    -GtkScrollbar-has-forward-stepper: false;
+}}
+scrollbar slider {{
+    min-width: 6px;
+    min-height: 24px;
+    border-radius: 999px;
+}}
+
 "#
             )
         } else {
@@ -5777,12 +6113,12 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
     padding: 0 6px;
     font-size: 12px;
     border-radius: 999px;
-    background-color: #D3E0F2;
-    border: 1px solid #B5C6DD;
+    background-color: #EEF1F5;
+    border: 1px solid #D8DEE7;
     color: #0F141A;
     font-weight: 600;
 }}
-.viewer-pill-group .viewer-btn:hover {{ background-color: #C3D4EB; }}
+.viewer-pill-group .viewer-btn:hover {{ background-color: #E2E8F0; }}
 .viewer-pill-label {{ font-size: 12px; color: #525866; padding: 0 4px; }}
 .viewer-btn {{
     background: transparent;
@@ -5999,7 +6335,7 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
 }}
 .viewer-present-bar .viewer-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
 .viewer-present-label {{ color: #F2F4F8; font-size: 12px; font-weight: 600; min-width: 40px; }}
-.viewer-present-btn {{ color: #007BFF; }}
+.viewer-present-btn {{ color: inherit; }}
 .viewer-thumb {{ border-width: 2px; }}
 
 .viewer-tools .viewer-btn {{ background-color: rgba(255, 255, 255, 0.72); border: 1px solid rgba(0, 0, 0, 0.08); padding: 4px 8px; }}
@@ -6014,16 +6350,56 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
     min-width: 26px;
     padding: 0 6px;
     font-weight: 600;
-    background-color: #D3E0F2;
-    border: 1px solid #B5C6DD;
+    background-color: #EEF1F5;
+    border: 1px solid #D8DEE7;
     color: #0F141A;
 }}
-.viewer-round-btn:hover {{ background-color: #C3D4EB; }}
+.viewer-round-btn:hover {{ background-color: #E2E8F0; }}
+.viewer-round-btn.active {{
+    background-color: #DCEBFF;
+    border-color: #007BFF;
+    color: #0056B3;
+}}
+.viewer-round-btn.active:hover {{ background-color: #CDE2FF; }}
 .viewer-present-bar .viewer-round-btn {{
     background-color: rgba(255, 255, 255, 0.12);
     border: 1px solid rgba(255, 255, 255, 0.12);
     color: #F2F4F8;
 }}
+.viewer-present-corner {{
+    background-color: rgba(16, 19, 27, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #FFFFFF;
+    min-height: 32px;
+    min-width: 32px;
+    padding: 0;
+}}
+.viewer-present-corner:hover {{ background-color: rgba(16, 19, 27, 0.82); }}
+.viewer-tools-btn label {{ color: #0F141A; font-weight: 700; }}
+scrollbar button {{
+    -gtk-icon-source: none;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+}}
+scrollbar.vertical {{
+    -GtkScrollbar-has-backward-stepper: false;
+    -GtkScrollbar-has-forward-stepper: false;
+}}
+scrollbar.horizontal {{
+    -GtkScrollbar-has-backward-stepper: false;
+    -GtkScrollbar-has-forward-stepper: false;
+}}
+scrollbar slider {{
+    min-width: 6px;
+    min-height: 24px;
+    border-radius: 999px;
+}}
+
 "#
             )
         }
@@ -6055,7 +6431,6 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let top_eb = gtk::EventBox::new();
     top_eb.set_visible_window(false);
     top_eb.set_size_request(-1, 48);
-    GlassWindow::attach_drag_handle(&win, &top_eb);
     let topbar = Overlay::new();
     style(&topbar, "viewer-topbar");
     top_eb.add(&topbar);
@@ -6064,8 +6439,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     left_box.set_halign(Align::Start);
     left_box.set_margin_start(12);
     left_box.set_valign(Align::Center);
-    let app_icon = Label::new(Some("▣"));
-    style(&app_icon, "viewer-app-icon");
+    let app_icon = viewer_logo();
     let title_col = Box::new(Orientation::Vertical, 0);
     let filename_lbl = Label::new(Some("Viewer"));
     filename_lbl.set_xalign(0.0);
@@ -6081,13 +6455,17 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     title_col.pack_start(&dims_lbl, false, false, 0);
     let open_btn = icon_button("document-open", "Open a document or image (Ctrl+O)");
     let sidebar_btn = icon_button("view-list", "Show or hide the page rail");
+    let title_drag = gtk::EventBox::new();
+    title_drag.set_visible_window(false);
+    title_drag.add(&title_col);
+    GlassWindow::attach_drag_handle(&win, &title_drag);
     left_box.pack_start(&app_icon, false, false, 0);
     left_box.pack_start(&open_btn, false, false, 0);
     left_box.pack_start(&sidebar_btn, false, false, 0);
-    left_box.pack_start(&title_col, false, false, 0);
+    left_box.pack_start(&title_drag, false, false, 0);
     topbar.add_overlay(&left_box);
 
-    let nav_pill = Box::new(Orientation::Horizontal, 2);
+    let nav_pill = Box::new(Orientation::Horizontal, 4);
     style(&nav_pill, "viewer-pill-group");
     let prev_btn = round_tool_button("‹", "Previous image, page or chapter (Left)");
     let rot_l_btn = round_tool_button("↺", "Rotate left (Shift+R)");
@@ -6100,6 +6478,9 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     page_entry.style_context().add_class("viewer-page-entry");
     page_entry.set_tooltip_text(Some("Jump to page"));
     let page_total = Label::new(Some("of 0"));
+    page_total.set_width_chars(10);
+    page_total.set_max_width_chars(12);
+    page_total.set_xalign(0.5);
     page_total.style_context().add_class("viewer-pill-label");
     let next_btn = round_tool_button("›", "Next image, page or chapter (Right)");
     let two_page_btn = round_tool_button("2P", "Toggle two-page book view");
@@ -6111,7 +6492,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     nav_pill.pack_start(&next_btn, false, false, 0);
     nav_pill.pack_start(&two_page_btn, false, false, 0);
 
-    let zoom_pill = Box::new(Orientation::Horizontal, 2);
+    let zoom_pill = Box::new(Orientation::Horizontal, 4);
     style(&zoom_pill, "viewer-pill-group");
     let zoom_out_btn = round_tool_button("−", "Zoom out (-)");
     let zoom_lbl = round_tool_button("100%", "Actual size (0)");
@@ -6120,7 +6501,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     for w in [&zoom_out_btn, &zoom_lbl, &zoom_in_btn, &fit_btn] {
         zoom_pill.pack_start(w, false, false, 0);
     }
-    let center_box = Box::new(Orientation::Horizontal, 8);
+    let center_box = Box::new(Orientation::Horizontal, 12);
     center_box.set_halign(Align::Center);
     center_box.set_valign(Align::Center);
     center_box.pack_start(&nav_pill, false, false, 0);
@@ -6132,8 +6513,9 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     right_box.set_valign(Align::Center);
     right_box.set_margin_end(10);
     let edit_btn = icon_button("document-edit", "Show image editing tools");
-    let tools_btn = tool_button("PDF tools", "Show PDF processing tools");
+    let tools_btn = round_tool_button("PDF tools", "Show PDF processing tools");
     tools_btn.style_context().add_class("viewer-tools-btn");
+    let reading_btn = reading_icon_button();
     let find_btn = icon_button("edit-find", "Search in this document (Ctrl+F)");
     let save_btn = icon_button("document-save", "Export or save a new copy; the source file is never changed");
     let print_btn = icon_button("document-print", "Print the current page or image");
@@ -6141,9 +6523,9 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let present_btn = icon_button("media-playback-start", "Present slides full screen (F5)");
     present_btn.style_context().add_class("viewer-present-btn");
     let info_btn = icon_button("dialog-information", "Toggle document information (I)");
-    let overflow_btn = tool_button("⋯", "More actions");
+    let overflow_btn = round_tool_button("⋯", "More actions");
     let controls = WindowControlsPill::new(&win);
-    for b in [&find_btn, &tools_btn, &edit_btn, &save_btn, &present_btn, &slideshow_btn, &overflow_btn] {
+    for b in [&find_btn, &tools_btn, &reading_btn, &edit_btn, &save_btn, &present_btn, &slideshow_btn, &overflow_btn] {
         right_box.pack_start(b, false, false, 0);
     }
     right_box.pack_start(controls.widget(), false, false, 4);
@@ -6219,28 +6601,6 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     reader_area.style_context().add_class("viewer-reader");
     hide_initially(&reader_area);
     overlay.add_overlay(&reader_area);
-
-    let reader_bar = Box::new(Orientation::Horizontal, 4);
-    reader_bar.set_halign(Align::Center);
-    reader_bar.set_valign(Align::End);
-    reader_bar.set_margin_bottom(14);
-    reader_bar.style_context().add_class("viewer-reader-bar");
-    let reader_prev = round_tool_button("‹", "Previous pages (Left)");
-    let reader_label = Label::new(Some("Pages 1–2 of 1"));
-    reader_label.style_context().add_class("viewer-reader-label");
-    let reader_progress = gtk::ProgressBar::new();
-    reader_progress.set_size_request(72, 3);
-    reader_progress.set_valign(Align::Center);
-    reader_progress.style_context().add_class("viewer-reader-progress");
-    let reader_next = round_tool_button("›", "Next pages (Right)");
-    let reader_aa = round_tool_button("Aa", "Reading settings");
-    reader_bar.pack_start(&reader_prev, false, false, 0);
-    reader_bar.pack_start(&reader_label, false, false, 0);
-    reader_bar.pack_start(&reader_progress, false, false, 2);
-    reader_bar.pack_start(&reader_next, false, false, 0);
-    reader_bar.pack_start(&reader_aa, false, false, 2);
-    hide_initially(&reader_bar);
-    overlay.add_overlay(&reader_bar);
 
     let csv_tree = TreeView::new();
     csv_tree.style_context().add_class("viewer-tree-view");
@@ -6448,23 +6808,35 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     video_dock.set_visible(false);
     overlay.add_overlay(&video_dock);
 
-    // ---- presentation mode control pill ----
+    // ---- presentation controls: hideable pill and PowerPoint-style corner arrows ----
     let present_bar = Box::new(Orientation::Horizontal, 8);
     present_bar.set_halign(Align::Center);
     present_bar.set_valign(Align::End);
-    present_bar.set_margin_bottom(24);
+    present_bar.set_margin_bottom(22);
     present_bar.style_context().add_class("viewer-present-bar");
-    let present_prev = round_tool_button("‹", "Previous slide (Left)");
     let present_label = Label::new(Some("1 / 1"));
     present_label.style_context().add_class("viewer-present-label");
-    let present_next = round_tool_button("›", "Next slide (Right or Space)");
     let present_exit = round_tool_button("Exit", "Exit presentation (Esc)");
-    present_bar.pack_start(&present_prev, false, false, 0);
-    present_bar.pack_start(&present_label, false, false, 4);
-    present_bar.pack_start(&present_next, false, false, 0);
-    present_bar.pack_start(&present_exit, false, false, 8);
+    present_bar.pack_start(&present_label, false, false, 2);
+    present_bar.pack_start(&present_exit, false, false, 6);
     hide_initially(&present_bar);
     overlay.add_overlay(&present_bar);
+    let present_prev_btn = round_tool_button("‹", "Previous slide (Left)");
+    present_prev_btn.style_context().add_class("viewer-present-corner");
+    present_prev_btn.set_halign(Align::Start);
+    present_prev_btn.set_valign(Align::End);
+    present_prev_btn.set_margin_start(22);
+    present_prev_btn.set_margin_bottom(18);
+    hide_initially(&present_prev_btn);
+    overlay.add_overlay(&present_prev_btn);
+    let present_next_btn = round_tool_button("›", "Next slide (Right or Space)");
+    present_next_btn.style_context().add_class("viewer-present-corner");
+    present_next_btn.set_halign(Align::End);
+    present_next_btn.set_valign(Align::End);
+    present_next_btn.set_margin_end(22);
+    present_next_btn.set_margin_bottom(18);
+    hide_initially(&present_next_btn);
+    overlay.add_overlay(&present_next_btn);
 
     // hidden legacy HUD container (controls now live in the top bar)
     let hud_empty = Box::new(Orientation::Horizontal, 0);
@@ -6505,7 +6877,6 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     })
     .with_epsilon(0.0005);
 
-    let overflow_menu = gtk::Menu::new();
     let (menu_export, menu_receiver) = crate::menu_export::start();
 
     let state = AppState {
@@ -6559,9 +6930,6 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         text_scroll,
         text_view,
         reader_area: reader_area.clone(),
-        reader_bar: reader_bar.clone(),
-        reader_label: reader_label.clone(),
-        reader_progress: reader_progress.clone(),
         csv_scroll,
         csv_tree,
         search_bar,
@@ -6587,12 +6955,14 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         video_audio_btn: video_audio_btn.clone(),
         video_sub_btn: video_sub_btn.clone(),
         overflow_btn: overflow_btn.clone(),
-        overflow_menu: overflow_menu.clone(),
         _menu_export: menu_export.map(Rc::new),
         top_eb: top_eb.clone(),
         present_btn: present_btn.clone(),
         present_bar: present_bar.clone(),
         present_label: present_label.clone(),
+        present_prev_btn: present_prev_btn.clone(),
+        present_next_btn: present_next_btn.clone(),
+        reading_btn: reading_btn.clone(),
         nav_pill,
         zoom_pill,
         left_title_box: title_col,
@@ -6605,11 +6975,29 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         let st = state.clone();
         present_btn.connect_clicked(move |_| st.toggle_presentation());
         let st = state.clone();
-        present_prev.connect_clicked(move |_| st.presentation_step(-1));
+        present_prev_btn.connect_clicked(move |_| st.presentation_step(-1));
         let st = state.clone();
-        present_next.connect_clicked(move |_| st.presentation_step(1));
+        present_next_btn.connect_clicked(move |_| st.presentation_step(1));
         let st = state.clone();
         present_exit.connect_clicked(move |_| st.stop_presentation());
+        let st = state.clone();
+        reading_btn.connect_clicked(move |_| st.toggle_tools());
+    }
+
+    // Modifier wheel: Ctrl+wheel zoom and Alt+wheel page change everywhere
+    {
+        let st = state.clone();
+        win.add_events(gdk::EventMask::SCROLL_MASK);
+        win.connect_scroll_event(move |_, event| st.handle_modifier_scroll(event));
+        for widget in [
+            state.reader_area.clone().upcast::<gtk::Widget>(),
+            state.text_scroll.clone().upcast::<gtk::Widget>(),
+            state.csv_scroll.clone().upcast::<gtk::Widget>(),
+        ] {
+            let st = state.clone();
+            widget.add_events(gdk::EventMask::SCROLL_MASK);
+            widget.connect_scroll_event(move |_, event| st.handle_modifier_scroll(event));
+        }
     }
 
     // Reader mode rendering and controls
@@ -6628,15 +7016,29 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
                     paper: st.data.reading_paper.borrow().clone(),
                     dark_theme: preferences::is_dark(),
                 };
-                crate::reader::draw_book(
-                    cr,
-                    w,
-                    h,
-                    &pages,
-                    &st.data.reader_title.borrow(),
-                    st.data.reader_page.get(),
-                    &style,
-                );
+                if st.data.reader_flip_active.get() {
+                    crate::reader::draw_book_transition(
+                        cr,
+                        w,
+                        h,
+                        &pages,
+                        &st.data.reader_title.borrow(),
+                        st.data.reader_flip_from.get(),
+                        st.data.reader_flip_to.get(),
+                        st.data.reader_flip_progress.get(),
+                        &style,
+                    );
+                } else {
+                    crate::reader::draw_book(
+                        cr,
+                        w,
+                        h,
+                        &pages,
+                        &st.data.reader_title.borrow(),
+                        st.data.reader_page.get(),
+                        &style,
+                    );
+                }
                 glib::Propagation::Stop
             }
         });
@@ -6646,21 +7048,6 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
             let h = f64::from(area.allocated_height());
             if w > 2.0 && h > 2.0 {
                 st.reflow_reader(w, h);
-            }
-        });
-        let st = state.clone();
-        reader_prev.connect_clicked(move |_| st.reader_turn(-2));
-        let st = state.clone();
-        reader_next.connect_clicked(move |_| st.reader_turn(2));
-        let st = state.clone();
-        reader_aa.connect_clicked(move |_| {
-            if st.data.tools_visible.get() {
-                st.data.tools_visible.set(false);
-                st.tools_root.set_visible(false);
-            } else {
-                st.data.tools_visible.set(true);
-                reveal(&st.tools_root);
-                st.refresh_tools_panel();
             }
         });
     }
@@ -6675,6 +7062,11 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     });
     let st = state.clone();
     canvas.connect_scroll_event(move |_, event| {
+        if event.state().contains(gdk::ModifierType::MOD1_MASK)
+            || event.state().contains(gdk::ModifierType::CONTROL_MASK)
+        {
+            return st.handle_modifier_scroll(event);
+        }
         let factor: f64 = match event.direction() {
             gdk::ScrollDirection::Up => 1.15,
             gdk::ScrollDirection::Down => 1.0 / 1.15,
@@ -6710,6 +7102,9 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     });
     let st = state.clone();
     canvas.connect_motion_notify_event(move |_, event| {
+        if st.data.presentation_active.get() && !st.data.present_controls_visible.get() {
+            st.show_presentation_controls();
+        }
         let (x, y) = event.position();
         st.canvas_handle_motion(x, y);
         glib::Propagation::Proceed
@@ -6979,45 +7374,10 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         });
     }
 
-    // Overflow menu
+    // Overflow menu is rebuilt per open so it only lists actions valid for the current document.
     {
-        let menu = overflow_menu.clone();
-        let add_item = |label: &str, action: &'static str, st: AppState| {
-            let item = gtk::MenuItem::with_label(label);
-            item.connect_activate(move |_| run_menu_action(&st, action));
-            item.show();
-            menu.append(&item);
-        };
-        add_item("Open…", "open", state.clone());
-        add_item("Close tab", "closetab", state.clone());
-        let sep = gtk::SeparatorMenuItem::new();
-        sep.show();
-        menu.append(&sep);
-        add_item("Search…", "find", state.clone());
-        add_item("Tools", "tools", state.clone());
-        add_item("Image editing", "edit", state.clone());
-        add_item("Save copy / Export…", "save", state.clone());
-        add_item("Print…", "print", state.clone());
-        add_item("Slideshow", "slideshow", state.clone());
-        add_item("Present slides", "present", state.clone());
-        add_item("Undo", "undo", state.clone());
-        add_item("Redo", "redo", state.clone());
-        add_item("Rotate left", "rotate-left", state.clone());
-        add_item("Rotate right", "rotate-right", state.clone());
-        add_item("Two-page spread", "two-page", state.clone());
-        let sep2 = gtk::SeparatorMenuItem::new();
-        sep2.show();
-        menu.append(&sep2);
-        add_item("Fit", "fit", state.clone());
-        add_item("Actual size", "actual", state.clone());
-        add_item("Fullscreen", "fullscreen", state.clone());
-        add_item("Information", "info", state.clone());
-        add_item("About Viewer", "about", state.clone());
-        menu.show_all();
-        let ui_menu = overflow_menu.clone();
-        state.overflow_btn.connect_clicked(move |button| {
-            ui_menu.popup_at_widget(button, gdk::Gravity::SouthEast, gdk::Gravity::NorthEast, None);
-        });
+        let st = state.clone();
+        state.overflow_btn.connect_clicked(move |button| st.show_overflow_menu(button));
     }
 
     // Native global menu actions (only active when the session bus exports it)
@@ -7089,6 +7449,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
                     let last = st.data.pages.borrow().len().saturating_sub(1);
                     st.presentation_go(last);
                 }
+                gdk::keys::constants::h | gdk::keys::constants::H => st.toggle_presentation_controls(),
                 _ => {}
             }
             return glib::Propagation::Stop;
@@ -7511,22 +7872,14 @@ impl AppState {
     }
 
     fn update_reader_bar(&self) {
-        let count = self.data.reader_pages.borrow().len().max(1);
-        let page = self.data.reader_page.get().min(count - 1);
-        let last = (page + 2).min(count);
-        let label = if last > page + 1 {
-            format!("Pages {}–{} of {}", page + 1, last, count)
-        } else {
-            format!("Page {} of {}", page + 1, count)
-        };
-        self.reader_label.set_text(&label);
-        let fraction = ((page + 2).min(count) as f64 / count as f64).clamp(0.0, 1.0);
-        self.reader_progress.set_fraction(fraction);
-        let kind = self.data.kind.get();
-        if kind == DocumentKind::Epub {
-            self.dims_lbl.set_text(&format!("EPUB · {label}"));
-        } else if kind.is_text_like() {
-            self.dims_lbl.set_text(&format!("{} · {label}", kind.label()));
+        self.update_nav_controls();
+    }
+
+    fn stop_reader_flip(&self) {
+        self.data.reader_flip_active.set(false);
+        self.data.reader_flip_progress.set(1.0);
+        if let Some(id) = self.data.reader_flip_timer.borrow_mut().take() {
+            let _ = id.remove();
         }
     }
 
@@ -7535,8 +7888,33 @@ impl AppState {
         let current = self.data.reader_page.get() as isize;
         let target = (current + delta).clamp(0, ((count - 1) / 2 * 2) as isize) as usize;
         if target != self.data.reader_page.get() {
+            let from = self.data.reader_page.get();
+            self.data.reader_flip_from.set(from);
+            self.data.reader_flip_to.set(target);
+            self.data.reader_flip_progress.set(0.0);
+            self.data.reader_flip_active.set(true);
             self.data.reader_page.set(target - target % 2);
             self.update_reader_bar();
+            if let Some(id) = self.data.reader_flip_timer.borrow_mut().take() {
+                let _ = id.remove();
+            }
+            let st = self.clone();
+            let id = glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+                if !st.data.reader_flip_active.get() {
+                    return glib::ControlFlow::Break;
+                }
+                let next = (st.data.reader_flip_progress.get() + 0.075).min(1.0);
+                st.data.reader_flip_progress.set(next);
+                st.reader_area.queue_draw();
+                if next >= 1.0 {
+                    st.data.reader_flip_active.set(false);
+                    *st.data.reader_flip_timer.borrow_mut() = None;
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
+            *self.data.reader_flip_timer.borrow_mut() = Some(id);
             self.reader_area.queue_draw();
         }
     }
@@ -7548,13 +7926,11 @@ impl AppState {
         if self.data.reading_layout.borrow().as_str() == "book" {
             self.text_scroll.set_visible(false);
             reveal(&self.reader_area);
-            reveal(&self.reader_bar);
             self.canvas.set_visible(false);
             self.queue_reader_reflow();
             self.reader_area.queue_draw();
         } else {
             self.reader_area.set_visible(false);
-            self.reader_bar.set_visible(false);
             self.text_scroll.set_no_show_all(false);
             reveal(&self.text_scroll);
             self.canvas.set_visible(false);
