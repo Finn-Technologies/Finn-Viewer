@@ -32,7 +32,7 @@ Qt-only pieces follow.
 | Images | implemented | PNG/JPEG/WebP/GIF/BMP/TIFF/SVG/SVGZ, gallery rail, prev/next, zoom/pan/rotate/flip, reset view, info card, copy image, slideshow, drag and drop, crop, paint layer, brightness/contrast/saturation/sharpness/shadows filters, export copy (PNG/JPEG/WebP/BMP/TIFF) with view transforms, printing |
 | PDF reading | implemented | rendered pages from `finn-doc-engine`, fit/zoom/actual size, page jump, one and two-page spread, page thumbnails, search with hit navigation, drag text selection and copy, info card metadata, password prompt |
 | PDF editing | implemented tools | working copy via engine: highlight/underline/strikeout, note, text box, ink, rectangle/ellipse/line/arrow, drawn signature, delete annotation, undo/redo, rotate/delete/move/swap/insert blank/insert pages/extract pages, page numbers, crop box, metadata, watermark, compress copy, protected copy, merge PDFs, redaction marks/apply, form fill/reset, save copy (never overwrites the opened file) |
-| Office | implemented display | Word/ODT/RTF, xlsx/xlsm/ods, pptx/ppt via engine display crates (CraftLibs), read-only notice, page rendering/navigation/zoom/two-page/search where text boxes exist |
+| Office | implemented display | Word/ODT/RTF, xlsx/xlsm/ods, pptx/ppt via engine display crates (CraftLibs), read-only notice, page rendering/navigation/zoom/two-page/search where text boxes exist; presentations have a full-screen Present mode (F5, arrow/click navigation, slide counter, animated slide transitions); object-level PowerPoint animation timelines are not exported because `deckcraft-anim` is not in the CraftLibs allowlist |
 | Text / Markdown / HTML | implemented | native Rust readers, open-book Reader Mode with Layout Book/Single/Scroll, Size, Margins, text-size stepper and paper swatches; find bar selects matches |
 | CSV / TSV | implemented | RFC 4180 parser, read-only grid, limits 128 MiB / 200k rows / 1024 columns |
 | EPUB | implemented | ZIP + XML spine parser, chapters, chapter navigation, open-book Reader Mode with Reading settings, find bar |
@@ -41,7 +41,7 @@ Qt-only pieces follow.
 | Animated GIF playback | implemented | frame decoding in Rust, timed playback, Space pause, frame controls in the image inspector, frame counter in metadata |
 | Tabs/session restore | implemented | conditional 36 px tab strip, close/switch tabs, dirty-PDF discard guard, session restore of tab paths |
 | Menus/global app menu | implemented | right-aligned overflow menu; com.canonical.dbusmenu export on the session bus at /MenuBar (`org.finn.Viewer`) and `FINN_GLOBAL_MENU=0` disable; no in-window menu bar is rendered; translations remain open |
-| Design system | implemented from Viewer.pen | 48 px glass topbar with grouped page/zoom pills, 248 px rail only for structured docs, image gallery strip with blue selection ring and on-image prev/next, docked 308 px tools/reading panels, reading settings (size/paper), light/dark tokens from UI redesign |
+| Design system | implemented from Viewer.pen | 48 px glass topbar with grouped page/zoom pills, 248 px rail only for structured docs, image gallery strip with blue selection ring and on-image prev/next, docked 308 px tools/reading panels, reading settings (size/paper), light/dark tokens from UI redesign; glass sidebars/tools and translucent topbar use FinnUI GlassWindow/GlassSidebar surfaces with compositor backdrop blur on FinnOS (tint alpha 0.45) |
 | Image export extras | implemented | resize width/height, JPEG/WebP quality, image-to-PDF export |
 
 ## Runtime

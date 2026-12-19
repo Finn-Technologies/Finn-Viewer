@@ -8,6 +8,7 @@ Standalone FinnOS glass image viewer built on `finn-ui` (`GlassWindow`, `WindowC
 - Pure-Rust in-process decoding for SVG, SVGZ, PNG, JPEG, WebP, GIF, BMP, and TIFF via `finn_ui::media` (zero `glycin` subprocesses)
 - Spring-animated zoom (`Fit`, `100%`, `−`, `+`, mouse wheel), drag-to-pan, 90° rotation left/right, horizontal/vertical flip, reset view, and toggleable Info card with metadata and quick actions
 - Slideshow for image folders (4 seconds per sibling, fullscreen, Space pauses, Escape stops)
+- Presentation mode for slides (F5 or Present button): full-screen slide, click/arrow navigation, slide counter and animated fade/slide transitions
 - Copy image to clipboard and keyboard shortcuts for zoom, fit, rotation, flips, info and fullscreen
 - Automatic directory sibling discovery for Prev/Next image browsing
 - Document engine bridge: PDF and Word/ODT/RTF, xlsx/ods, pptx/ppt pages rendered through `finn-doc-engine` with the existing Rust CraftLibs stack (display-only Office, full PDF working-copy tools: annotations, pages, forms, metadata, watermark, redaction, compress, protected copy, extract/merge, undo/redo, save copy)

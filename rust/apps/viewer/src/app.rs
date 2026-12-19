@@ -210,6 +210,13 @@ struct ViewerData {
     reader_title: RefCell<String>,
     reader_pages: RefCell<Vec<Vec<String>>>,
     reader_page: Cell<usize>,
+    presentation_active: Cell<bool>,
+    presentation_was_fullscreen: Cell<bool>,
+    presentation_was_two_page: Cell<bool>,
+    presentation_alpha: Cell<f64>,
+    presentation_shift: Cell<f64>,
+    presentation_prev: RefCell<Option<gtk::gdk_pixbuf::Pixbuf>>,
+    presentation_anim: RefCell<Option<glib::SourceId>>,
     video_seeking: Cell<bool>,
 }
 
@@ -310,6 +317,13 @@ impl Default for ViewerData {
             reader_title: RefCell::new(String::new()),
             reader_pages: RefCell::new(Vec::new()),
             reader_page: Cell::new(0),
+            presentation_active: Cell::new(false),
+            presentation_was_fullscreen: Cell::new(false),
+            presentation_was_two_page: Cell::new(false),
+            presentation_alpha: Cell::new(1.0),
+            presentation_shift: Cell::new(0.0),
+            presentation_prev: RefCell::new(None),
+            presentation_anim: RefCell::new(None),
             video_seeking: Cell::new(false),
         }
     }
@@ -397,6 +411,10 @@ struct AppState {
     overflow_btn: Button,
     overflow_menu: gtk::Menu,
     _menu_export: Option<Rc<crate::menu_export::MenuExport>>,
+    top_eb: gtk::EventBox,
+    present_btn: Button,
+    present_bar: Box,
+    present_label: Label,
     nav_pill: Box,
     zoom_pill: Box,
     left_title_box: Box,
@@ -441,6 +459,7 @@ fn run_menu_action(st: &AppState, action: &str) {
         "redo" => st.pdf_redo(),
         "fullscreen" => st.toggle_fullscreen(),
         "slideshow" => st.toggle_slideshow(),
+        "present" => st.toggle_presentation(),
         "fit" => st.fit_current(),
         "actual" => st.actual_size(),
         "rotate-left" => st.rotate(-1),
@@ -799,6 +818,130 @@ impl AppState {
         } else {
             "Slideshow"
         });
+    }
+
+    fn presentation_step(&self, delta: isize) {
+        if !self.data.presentation_active.get() || self.data.kind.get() != DocumentKind::Slides {
+            return;
+        }
+        let count = self.data.pages.borrow().len();
+        if count == 0 {
+            return;
+        }
+        let current = self.data.current_page.get().min(count - 1);
+        let target = (current as isize + delta).clamp(0, (count - 1) as isize) as usize;
+        if target == current {
+            return;
+        }
+        let previous = self
+            .data
+            .page_images
+            .borrow()
+            .iter()
+            .find(|(page, _)| *page == current)
+            .map(|(_, pixbuf)| pixbuf.clone());
+        *self.data.presentation_prev.borrow_mut() = previous;
+        self.data.current_page.set(target);
+        self.data.presentation_shift.set(if target > current { 36.0 } else { -36.0 });
+        self.data.presentation_alpha.set(0.0);
+        self.render_engine_pages();
+        self.update_present_label();
+        self.start_presentation_anim();
+    }
+
+    fn presentation_go(&self, index: usize) {
+        if !self.data.presentation_active.get() {
+            return;
+        }
+        let current = self.data.current_page.get() as isize;
+        let target = index as isize;
+        if target == current {
+            return;
+        }
+        self.presentation_step(target - current);
+    }
+
+    fn update_present_label(&self) {
+        let count = self.data.pages.borrow().len().max(1);
+        let page = self.data.current_page.get().min(count - 1);
+        self.present_label.set_text(&format!("{} / {}", page + 1, count));
+    }
+
+    fn start_presentation_anim(&self) {
+        if let Some(id) = self.data.presentation_anim.borrow_mut().take() {
+            id.remove();
+        }
+        self.data.presentation_alpha.set(0.0);
+        let st = self.clone();
+        let id = glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+            if !st.data.presentation_active.get() {
+                return glib::ControlFlow::Break;
+            }
+            let next = (st.data.presentation_alpha.get() + 0.085).min(1.0);
+            st.data.presentation_alpha.set(next);
+            st.canvas.queue_draw();
+            if next >= 1.0 {
+                *st.data.presentation_prev.borrow_mut() = None;
+                *st.data.presentation_anim.borrow_mut() = None;
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+        *self.data.presentation_anim.borrow_mut() = Some(id);
+    }
+
+    fn start_presentation(&self) {
+        if self.data.kind.get() != DocumentKind::Slides
+            || self.data.presentation_active.get()
+            || self.data.pages.borrow().is_empty()
+        {
+            return;
+        }
+        self.data.presentation_was_fullscreen.set(self.data.fullscreen.get());
+        self.data.presentation_was_two_page.set(self.data.two_page.get());
+        self.data.two_page.set(false);
+        self.data.presentation_active.set(true);
+        self.data.presentation_alpha.set(1.0);
+        self.data.presentation_shift.set(0.0);
+        *self.data.presentation_prev.borrow_mut() = None;
+        self.set_fullscreen(true);
+        self.update_nav_controls();
+        reveal(&self.present_bar);
+        self.update_present_label();
+        self.render_engine_pages();
+        self.canvas.queue_draw();
+    }
+
+    fn stop_presentation(&self) {
+        if !self.data.presentation_active.get() {
+            return;
+        }
+        self.data.presentation_active.set(false);
+        if let Some(id) = self.data.presentation_anim.borrow_mut().take() {
+            id.remove();
+        }
+        *self.data.presentation_prev.borrow_mut() = None;
+        self.data.presentation_alpha.set(1.0);
+        self.data.presentation_shift.set(0.0);
+        self.present_bar.set_visible(false);
+        self.top_eb.set_visible(true);
+        self.data.two_page.set(self.data.presentation_was_two_page.get());
+        if !self.data.presentation_was_fullscreen.get() {
+            self.set_fullscreen(false);
+        }
+        self.rebuild_tab_strip();
+        self.update_nav_controls();
+        self.schedule_layout_refresh();
+        self.canvas.queue_draw();
+    }
+
+    fn toggle_presentation(&self) {
+        if self.data.presentation_active.get() {
+            self.stop_presentation();
+        } else {
+            self.start_presentation();
+        }
     }
 
     fn toggle_slideshow(&self) {
@@ -1891,6 +2034,26 @@ impl AppState {
     }
 
     fn update_nav_controls(&self) {
+        if self.data.presentation_active.get() {
+            self.top_eb.set_visible(false);
+            self.tab_strip.set_visible(false);
+            self.sidebar_root.set_visible(false);
+            self.tools_root.set_visible(false);
+            self.gallery_strip.set_visible(false);
+            self.stage_prev_btn.set_visible(false);
+            self.stage_next_btn.set_visible(false);
+            self.video_dock.set_visible(false);
+            self.reader_area.set_visible(false);
+            self.reader_bar.set_visible(false);
+            self.text_scroll.set_visible(false);
+            self.csv_scroll.set_visible(false);
+            self.search_bar.set_visible(false);
+            self.info_card.set_visible(false);
+            self.notice_box.set_visible(false);
+            self.nav_pill.set_visible(false);
+            self.zoom_pill.set_visible(false);
+            return;
+        }
         let kind = self.data.kind.get();
         let has_image = kind.is_image() && self.data.pixbuf.borrow().is_some();
         let paged = kind.is_paged();
@@ -1928,6 +2091,7 @@ impl AppState {
         self.sidebar_btn.set_visible(structured && self.data.kind.get() != DocumentKind::Video && !reader_book);
         self.slideshow_btn
             .set_visible(kind.is_image() && self.data.gallery.borrow().len() > 1);
+        self.present_btn.set_visible(kind == DocumentKind::Slides);
         self.edit_btn.set_visible(kind.is_image());
         let tools_visible = kind.is_pdf() && !self.data.read_only.get() || text_like || kind == DocumentKind::Video;
         self.tools_btn.set_visible(tools_visible);
@@ -4155,7 +4319,62 @@ fn draw_video_subtitle(cr: &gtk::cairo::Context, x: f64, y: f64, dw: f64, dh: f6
     cr.restore().ok();
 }
 
+fn draw_presentation(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
+    cr.set_source_rgb(0.0, 0.0, 0.0);
+    let _ = cr.paint();
+    let page = data.current_page.get();
+    let current = data
+        .page_images
+        .borrow()
+        .iter()
+        .find(|(index, _)| *index == page)
+        .map(|(_, pixbuf)| pixbuf.clone());
+    let raw = data.presentation_alpha.get().clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - raw).powi(3);
+    let draw_slide = |pixbuf: &gtk::gdk_pixbuf::Pixbuf, alpha: f64, offset: f64, scale_delta: f64| {
+        let iw = f64::from(pixbuf.width());
+        let ih = f64::from(pixbuf.height());
+        if iw <= 0.0 || ih <= 0.0 {
+            return;
+        }
+        let fit = (w / iw).min(h / ih);
+        let scale = fit * (1.0 + scale_delta);
+        let dw = iw * scale;
+        let dh = ih * scale;
+        let x = (w - dw) * 0.5 + offset;
+        let y = (h - dh) * 0.5;
+        cr.save().ok();
+        cr.translate(x, y);
+        cr.scale(scale, scale);
+        cr.set_source_pixbuf(pixbuf, 0.0, 0.0);
+        let _ = cr.paint_with_alpha(alpha);
+        cr.restore().ok();
+    };
+    let previous = data.presentation_prev.borrow().clone();
+    if let Some(prev) = previous.as_ref() {
+        draw_slide(prev, 1.0, -data.presentation_shift.get() * eased * 0.35, 0.0);
+    }
+    if let Some(pixbuf) = current {
+        let alpha = if previous.is_some() { eased } else { 1.0 };
+        let offset = if previous.is_some() {
+            data.presentation_shift.get() * (1.0 - eased)
+        } else {
+            0.0
+        };
+        let scale_delta = if previous.is_some() {
+            -0.018 * (1.0 - eased)
+        } else {
+            0.0
+        };
+        draw_slide(&pixbuf, alpha, offset, scale_delta);
+    }
+}
+
 fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
+    if data.presentation_active.get() {
+        draw_presentation(cr, w, h, data);
+        return;
+    }
     let dark = preferences::is_dark();
     cr.save().ok();
     rounded_rect_path(cr, 0.0, 0.0, w, h, 12.0);
@@ -5425,6 +5644,26 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
 .viewer-reader-label {{ font-size: 12px; font-weight: 600; color: #0F141A; min-width: 120px; }}
 .viewer-reader-progress trough {{ background-color: #E3E7EE; border-radius: 999px; min-height: 4px; border: none; }}
 .viewer-reader-progress progress {{ background-color: #007BFF; border-radius: 999px; min-height: 4px; }}
+.viewer-present-bar {{
+    background-color: rgba(16, 19, 27, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+    padding: 8px 12px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
+}}
+.viewer-present-bar .viewer-btn {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    color: #F2F4F8;
+    min-height: 30px;
+    min-width: 30px;
+    padding: 0 8px;
+}}
+.viewer-present-bar .viewer-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
+.viewer-present-label {{ color: #F2F4F8; font-size: 12px; font-weight: 600; min-width: 40px; }}
+.viewer-present-btn {{ color: #007BFF; }}
 .viewer-thumb {{ border-width: 2px; }}
 
 .viewer-tools .viewer-btn {{ background-color: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.10); padding: 4px 8px; }}
@@ -5668,6 +5907,26 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
 .viewer-reader-label {{ font-size: 12px; font-weight: 600; color: #0F141A; min-width: 120px; }}
 .viewer-reader-progress trough {{ background-color: #E3E7EE; border-radius: 999px; min-height: 4px; border: none; }}
 .viewer-reader-progress progress {{ background-color: #007BFF; border-radius: 999px; min-height: 4px; }}
+.viewer-present-bar {{
+    background-color: rgba(16, 19, 27, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+    padding: 8px 12px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
+}}
+.viewer-present-bar .viewer-btn {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    color: #F2F4F8;
+    min-height: 30px;
+    min-width: 30px;
+    padding: 0 8px;
+}}
+.viewer-present-bar .viewer-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
+.viewer-present-label {{ color: #F2F4F8; font-size: 12px; font-weight: 600; min-width: 40px; }}
+.viewer-present-btn {{ color: #007BFF; }}
 .viewer-thumb {{ border-width: 2px; }}
 
 .viewer-tools .viewer-btn {{ background-color: rgba(255, 255, 255, 0.72); border: 1px solid rgba(0, 0, 0, 0.08); padding: 4px 8px; }}
@@ -5695,7 +5954,7 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
 
 pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let glass = GlassWindow::new("Viewer", 1120, 720, 12.0);
-    glass.set_tint_alpha(0.72);
+    glass.set_tint_alpha(0.45);
     let win = glass.window().clone();
     win.set_size_request(780, 520);
     install_css(&win);
@@ -5789,10 +6048,12 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let save_btn = icon_button("document-save", "Export or save a new copy; the source file is never changed");
     let print_btn = icon_button("document-print", "Print the current page or image");
     let slideshow_btn = icon_button("media-playback-start", "Start a slideshow of the folder images");
+    let present_btn = icon_button("media-playback-start", "Present slides full screen (F5)");
+    present_btn.style_context().add_class("viewer-present-btn");
     let info_btn = icon_button("dialog-information", "Toggle document information (I)");
     let overflow_btn = tool_button("⋯", "More actions");
     let controls = WindowControlsPill::new(&win);
-    for b in [&find_btn, &tools_btn, &edit_btn, &save_btn, &slideshow_btn, &overflow_btn] {
+    for b in [&find_btn, &tools_btn, &edit_btn, &save_btn, &present_btn, &slideshow_btn, &overflow_btn] {
         right_box.pack_start(b, false, false, 0);
     }
     right_box.pack_start(controls.widget(), false, false, 4);
@@ -6097,6 +6358,24 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     video_dock.set_visible(false);
     overlay.add_overlay(&video_dock);
 
+    // ---- presentation mode control pill ----
+    let present_bar = Box::new(Orientation::Horizontal, 8);
+    present_bar.set_halign(Align::Center);
+    present_bar.set_valign(Align::End);
+    present_bar.set_margin_bottom(24);
+    present_bar.style_context().add_class("viewer-present-bar");
+    let present_prev = tool_button("‹", "Previous slide (Left)");
+    let present_label = Label::new(Some("1 / 1"));
+    present_label.style_context().add_class("viewer-present-label");
+    let present_next = tool_button("›", "Next slide (Right or Space)");
+    let present_exit = tool_button("Exit", "Exit presentation (Esc)");
+    present_bar.pack_start(&present_prev, false, false, 0);
+    present_bar.pack_start(&present_label, false, false, 4);
+    present_bar.pack_start(&present_next, false, false, 0);
+    present_bar.pack_start(&present_exit, false, false, 8);
+    hide_initially(&present_bar);
+    overlay.add_overlay(&present_bar);
+
     // hidden legacy HUD container (controls now live in the top bar)
     let hud_empty = Box::new(Orientation::Horizontal, 0);
     hud_empty.set_no_show_all(true);
@@ -6220,12 +6499,28 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         overflow_btn: overflow_btn.clone(),
         overflow_menu: overflow_menu.clone(),
         _menu_export: menu_export.map(Rc::new),
+        top_eb: top_eb.clone(),
+        present_btn: present_btn.clone(),
+        present_bar: present_bar.clone(),
+        present_label: present_label.clone(),
         nav_pill,
         zoom_pill,
         left_title_box: title_col,
     };
     state.update_nav_controls();
     state.apply_reading_style();
+
+    // Presentation controls
+    {
+        let st = state.clone();
+        present_btn.connect_clicked(move |_| st.toggle_presentation());
+        let st = state.clone();
+        present_prev.connect_clicked(move |_| st.presentation_step(-1));
+        let st = state.clone();
+        present_next.connect_clicked(move |_| st.presentation_step(1));
+        let st = state.clone();
+        present_exit.connect_clicked(move |_| st.stop_presentation());
+    }
 
     // Reader mode rendering and controls
     {
@@ -6308,6 +6603,10 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     canvas.connect_button_press_event(move |_, event| {
         if event.button() != 1 {
             return glib::Propagation::Proceed;
+        }
+        if st.data.presentation_active.get() {
+            st.presentation_step(1);
+            return glib::Propagation::Stop;
         }
         let (x, y) = event.position();
         if event.event_type() == gdk::EventType::DoubleButtonPress {
@@ -6610,6 +6909,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         add_item("Save copy / Export…", "save", state.clone());
         add_item("Print…", "print", state.clone());
         add_item("Slideshow", "slideshow", state.clone());
+        add_item("Present slides", "present", state.clone());
         add_item("Undo", "undo", state.clone());
         add_item("Redo", "redo", state.clone());
         add_item("Rotate left", "rotate-left", state.clone());
@@ -6648,6 +6948,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
                     crate::menu_export::MenuAction::Redo => "redo",
                     crate::menu_export::MenuAction::Fullscreen => "fullscreen",
                     crate::menu_export::MenuAction::Slideshow => "slideshow",
+                    crate::menu_export::MenuAction::Present => "present",
                     crate::menu_export::MenuAction::Fit => "fit",
                     crate::menu_export::MenuAction::Actual => "actual",
                     crate::menu_export::MenuAction::RotateLeft => "rotate-left",
@@ -6681,6 +6982,32 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
                 }
                 _ => {}
             }
+        }
+        if st.data.presentation_active.get() {
+            match key {
+                gdk::keys::constants::Escape | gdk::keys::constants::F5 => st.stop_presentation(),
+                gdk::keys::constants::Right
+                | gdk::keys::constants::Page_Down
+                | gdk::keys::constants::space
+                | gdk::keys::constants::Return
+                | gdk::keys::constants::KP_Enter => st.presentation_step(1),
+                gdk::keys::constants::Left
+                | gdk::keys::constants::Page_Up
+                | gdk::keys::constants::BackSpace => st.presentation_step(-1),
+                gdk::keys::constants::Home => st.presentation_go(0),
+                gdk::keys::constants::End => {
+                    let last = st.data.pages.borrow().len().saturating_sub(1);
+                    st.presentation_go(last);
+                }
+                _ => {}
+            }
+            return glib::Propagation::Stop;
+        }
+        if key == gdk::keys::constants::F5 {
+            if st.data.kind.get() == DocumentKind::Slides {
+                st.toggle_presentation();
+            }
+            return glib::Propagation::Stop;
         }
         if ctrl && matches!(key, gdk::keys::constants::o | gdk::keys::constants::O)
             || ctrl && matches!(key, gdk::keys::constants::t | gdk::keys::constants::T)
