@@ -3,6 +3,7 @@
 
 use finn_ui::gtk::gdk_pixbuf::Pixbuf;
 use std::cell::{Cell, RefCell};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,6 +19,207 @@ pub struct VideoInfo {
     pub height: u32,
     pub duration: f64,
     pub fps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaTrack {
+    pub ordinal: usize,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum SubtitleSource {
+    Embedded(usize),
+    Sidecar(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct SubtitleTrack {
+    pub label: String,
+    pub source: SubtitleSource,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubtitleCue {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+pub fn probe_streams(path: &Path) -> (Vec<MediaTrack>, Vec<SubtitleTrack>) {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v", "error",
+            "-show_entries", "stream=index,codec_type,codec_name:stream_tags=title,language",
+            "-of", "json",
+            path.to_str().unwrap_or(""),
+        ])
+        .output();
+    let mut audio = Vec::new();
+    let mut subtitles = Vec::new();
+    if let Ok(output) = output {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(streams) = value.get("streams").and_then(|s| s.as_array()) {
+                    let mut audio_ordinal = 0usize;
+                    let mut sub_ordinal = 0usize;
+                    for stream in streams {
+                        let kind = stream.get("codec_type").and_then(|v| v.as_str()).unwrap_or("");
+                        if kind != "audio" && kind != "subtitle" {
+                            continue;
+                        }
+                        let codec = stream.get("codec_name").and_then(|v| v.as_str()).unwrap_or("");
+                        let tags = stream.get("tags");
+                        let title = tags.and_then(|t| t.get("title")).and_then(|v| v.as_str()).unwrap_or("");
+                        let language = tags.and_then(|t| t.get("language")).and_then(|v| v.as_str()).unwrap_or("");
+                        let detail = if !title.is_empty() {
+                            title.to_string()
+                        } else if !language.is_empty() {
+                            language.to_string()
+                        } else {
+                            String::new()
+                        };
+                        if kind == "audio" {
+                            let label = if detail.is_empty() {
+                                format!("Audio {}", audio_ordinal + 1)
+                            } else {
+                                format!("Audio {}: {}", audio_ordinal + 1, detail)
+                            };
+                            audio.push(MediaTrack { ordinal: audio_ordinal, label });
+                            audio_ordinal += 1;
+                        } else {
+                            let label = if detail.is_empty() {
+                                format!("Subtitle {} ({})", sub_ordinal + 1, codec.to_ascii_uppercase())
+                            } else {
+                                format!("Subtitle {}: {}", sub_ordinal + 1, detail)
+                            };
+                            subtitles.push(SubtitleTrack {
+                                label,
+                                source: SubtitleSource::Embedded(sub_ordinal),
+                            });
+                            sub_ordinal += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path.file_stem().and_then(|v| v.to_str()).unwrap_or("");
+    for extension in ["srt", "vtt"] {
+        let candidate = parent.join(format!("{stem}.{extension}"));
+        if candidate.is_file() {
+            subtitles.insert(
+                0,
+                SubtitleTrack {
+                    label: format!("Sidecar ({})", extension.to_ascii_uppercase()),
+                    source: SubtitleSource::Sidecar(candidate),
+                },
+            );
+            break;
+        }
+    }
+    (audio, subtitles)
+}
+
+pub fn load_subtitle_cues(path: &Path, source: &SubtitleSource) -> Vec<SubtitleCue> {
+    let text = match source {
+        SubtitleSource::Sidecar(file) => fs::read_to_string(file).ok(),
+        SubtitleSource::Embedded(ordinal) => {
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-v", "error",
+                    "-i", path.to_str().unwrap_or(""),
+                    "-map", &format!("0:s:{ordinal}"),
+                    "-f", "srt",
+                    "-",
+                ])
+                .output();
+            match output {
+                Ok(output) if output.status.success() => {
+                    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+                }
+                _ => None,
+            }
+        }
+    };
+    let Some(text) = text else { return Vec::new() };
+    parse_subtitles(&text)
+}
+
+fn parse_timestamp(value: &str) -> Option<f64> {
+    let cleaned = value.trim().replace(',', ".");
+    let mut parts = cleaned.split(':');
+    let first: f64 = parts.next()?.trim().parse().ok()?;
+    let second: f64 = parts.next().unwrap_or("0").trim().parse().ok()?;
+    let third: f64 = parts.next().unwrap_or("0").trim().parse().ok()?;
+    Some(first * 3600.0 + second * 60.0 + third)
+}
+
+fn strip_subtitle_markup(text: &str) -> String {
+    let mut result = String::new();
+    let mut in_tag = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            in_tag = true;
+            continue;
+        }
+        if ch == '>' && in_tag {
+            in_tag = false;
+            continue;
+        }
+        if in_tag {
+            continue;
+        }
+        if ch == '\\' && matches!(chars.peek(), Some('N' | 'n')) {
+            chars.next();
+            result.push('\n');
+            continue;
+        }
+        result.push(ch);
+    }
+    result
+}
+
+pub fn parse_subtitles(text: &str) -> Vec<SubtitleCue> {
+    let mut cues = Vec::new();
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let Some(index) = lines.iter().position(|line| line.contains("-->")) else {
+            continue;
+        };
+        let timing = lines[index];
+        let Some((left, right)) = timing.split_once("-->") else {
+            continue;
+        };
+        let Some(start) = parse_timestamp(left) else {
+            continue;
+        };
+        let end_part = right.split_whitespace().next().unwrap_or("");
+        let Some(end) = parse_timestamp(end_part) else {
+            continue;
+        };
+        let body: Vec<String> = lines
+            .iter()
+            .skip(index + 1)
+            .map(|line| strip_subtitle_markup(line))
+            .collect();
+        let joined = body.join("\n");
+        if !joined.trim().is_empty() {
+            cues.push(SubtitleCue {
+                start,
+                end,
+                text: joined.trim().to_string(),
+            });
+        }
+    }
+    cues
 }
 
 pub fn probe(path: &Path) -> Result<VideoInfo, String> {
@@ -96,6 +298,9 @@ pub struct VideoPlayer {
     pub volume: Rc<Cell<f64>>,
     pub muted: Rc<Cell<bool>>,
     loop_video: Rc<Cell<bool>>,
+    speed: Rc<Cell<f64>>,
+    audio_track: Rc<Cell<usize>>,
+    cues: RefCell<Vec<SubtitleCue>>,
     current_start: Cell<f64>,
 }
 
@@ -116,12 +321,58 @@ impl VideoPlayer {
             volume: Rc::new(Cell::new(1.0)),
             muted: Rc::new(Cell::new(false)),
             loop_video: Rc::new(Cell::new(false)),
+            speed: Rc::new(Cell::new(1.0)),
+            audio_track: Rc::new(Cell::new(0)),
+            cues: RefCell::new(Vec::new()),
             current_start: Cell::new(0.0),
         })
     }
 
     pub fn loop_enabled(&self) -> Rc<Cell<bool>> {
         self.loop_video.clone()
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.speed.get()
+    }
+
+    pub fn set_speed(&self, value: f64) {
+        let value = value.clamp(0.25, 4.0);
+        if (self.speed.get() - value).abs() < 1e-6 {
+            return;
+        }
+        self.speed.set(value);
+        if self.is_playing() {
+            let time = self.current_time();
+            self.restart_at(time);
+        }
+    }
+
+    pub fn audio_track(&self) -> usize {
+        self.audio_track.get()
+    }
+
+    pub fn set_audio_track(&self, ordinal: usize) {
+        if self.audio_track.get() == ordinal {
+            return;
+        }
+        self.audio_track.set(ordinal);
+        if self.is_playing() {
+            let time = self.current_time();
+            self.restart_at(time);
+        }
+    }
+
+    pub fn set_subtitles(&self, cues: Vec<SubtitleCue>) {
+        *self.cues.borrow_mut() = cues;
+    }
+
+    pub fn subtitle_at(&self, time: f64) -> Option<String> {
+        self.cues
+            .borrow()
+            .iter()
+            .find(|cue| time >= cue.start && time <= cue.end)
+            .map(|cue| cue.text.clone())
     }
 
     pub fn is_playing(&self) -> bool {
@@ -240,18 +491,30 @@ impl VideoPlayer {
         // Optional audio track via ffplay; failures are silent.
         if !self.muted.get() {
             let volume = (self.volume.get() * 100.0).round().clamp(0.0, 100.0) as i32;
+            let speed = self.speed.get().clamp(0.25, 4.0);
+            let mut args: Vec<String> = vec![
+                "-nodisp".into(),
+                "-autoexit".into(),
+                "-loglevel".into(),
+                "quiet".into(),
+                "-volume".into(),
+                volume.to_string(),
+                "-ss".into(),
+                format!("{start:.3}"),
+            ];
+            if (speed - 1.0).abs() > 1e-3 {
+                let tempo = speed.clamp(0.5, 2.0);
+                args.push("-af".into());
+                args.push(format!("atempo={tempo:.3}"));
+            }
+            let track = self.audio_track.get();
+            if track > 0 {
+                args.push("-ast".into());
+                args.push(format!("a:{track}"));
+            }
+            args.push(self.path.to_str().unwrap_or("").into());
             let audio = Command::new("ffplay")
-                .args([
-                    "-nodisp",
-                    "-autoexit",
-                    "-loglevel",
-                    "quiet",
-                    "-volume",
-                    &volume.to_string(),
-                    "-ss",
-                    &format!("{start:.3}"),
-                    self.path.to_str().unwrap_or(""),
-                ])
+                .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -263,7 +526,8 @@ impl VideoPlayer {
             }
         }
         let shared = self.shared.clone();
-        let frame_delay = Duration::from_secs_f64(1.0 / fps);
+        let speed = self.speed.get().clamp(0.25, 4.0);
+        let frame_delay = Duration::from_secs_f64(1.0 / (fps * speed));
         thread::spawn(move || {
             let mut buffer = vec![0u8; frame_size];
             let mut index = 0u64;
@@ -339,5 +603,24 @@ impl VideoPlayer {
 impl Drop for VideoPlayer {
     fn drop(&mut self) {
         self.pause();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_srt_and_vtt_cues() {
+        let srt = "1\n00:00:01,000 --> 00:00:03,500\nHello <b>coast</b>\nsecond line\n\n2\n00:00:04,000 --> 00:00:05,000\nNext\n";
+        let cues = parse_subtitles(srt);
+        assert_eq!(cues.len(), 2);
+        assert!((cues[0].start - 1.0).abs() < 1e-6);
+        assert!((cues[0].end - 3.5).abs() < 1e-6);
+        assert_eq!(cues[0].text, "Hello coast\nsecond line");
+        let vtt = "WEBVTT\n\n00:00:02.000 --> 00:00:03.000\nCue\n";
+        let cues = parse_subtitles(vtt);
+        assert_eq!(cues.len(), 1);
+        assert!((cues[0].start - 2.0).abs() < 1e-6);
     }
 }

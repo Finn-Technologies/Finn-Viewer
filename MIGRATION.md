@@ -37,7 +37,7 @@ Qt-only pieces follow.
 | CSV / TSV | implemented | RFC 4180 parser, read-only grid, limits 128 MiB / 200k rows / 1024 columns |
 | EPUB | implemented basic | ZIP + XML spine parser, chapters, chapter navigation, text stage, find bar |
 | Printing | implemented basic | GTK print operation for current image/page (print dialog/CUPS backend) |
-| Video | implemented basic | ffmpeg/ffprobe frame playback on dark stage, bottom transport dock (play/pause, skip, seek, time, audio via ffplay, mute, loop, fullscreen), frame save; codec/subtitle track menus are still limited |
+| Video | implemented | ffmpeg/ffprobe frame playback on dark stage, bottom transport dock (play/pause, skip, seek, time, audio via ffplay, mute, loop, fullscreen), frame save, playback speed 0.5x to 2x, audio track selection when multiple streams exist, embedded and sidecar SRT/VTT subtitles |
 | Animated GIF playback | implemented | frame decoding in Rust, timed playback, Space pause, frame controls in the image inspector, frame counter in metadata |
 | Tabs/session restore | implemented | conditional 36 px tab strip, close/switch tabs, dirty-PDF discard guard, session restore of tab paths |
 | Menus/global app menu | partially | right-aligned overflow menu with document/edit/view/help actions; translations and D-Bus/KDE global menu remain open |

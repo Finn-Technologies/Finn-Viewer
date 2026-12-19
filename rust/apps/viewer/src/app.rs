@@ -6,7 +6,7 @@
 use crate::animation::load_gif;
 use crate::content::{self, Chapter, CsvTable};
 use crate::pdf_export::save_image_as_pdf;
-use crate::video::VideoPlayer;
+use crate::video::{load_subtitle_cues, MediaTrack, SubtitleTrack, VideoPlayer};
 use crate::document::DocumentKind;
 use crate::engine::{
     as_bool_dirty, redo_label, undo_label, EngineClient, TextBox, TextResult,
@@ -197,6 +197,10 @@ struct ViewerData {
     video_player: RefCell<Option<Rc<VideoPlayer>>>,
     video_frame: RefCell<Option<gtk::gdk_pixbuf::Pixbuf>>,
     video_timer: RefCell<Option<glib::SourceId>>,
+    video_audio_tracks: RefCell<Vec<MediaTrack>>,
+    video_subtitle_tracks: RefCell<Vec<SubtitleTrack>>,
+    video_subtitle_index: Cell<isize>,
+    video_subtitle_text: RefCell<Option<String>>,
     reading_scale: Cell<i32>,
     reading_paper: RefCell<String>,
     video_seeking: Cell<bool>,
@@ -286,6 +290,10 @@ impl Default for ViewerData {
             video_player: RefCell::new(None),
             video_frame: RefCell::new(None),
             video_timer: RefCell::new(None),
+            video_audio_tracks: RefCell::new(Vec::new()),
+            video_subtitle_tracks: RefCell::new(Vec::new()),
+            video_subtitle_index: Cell::new(-1),
+            video_subtitle_text: RefCell::new(None),
             reading_scale: Cell::new(100),
             reading_paper: RefCell::new("system".into()),
             video_seeking: Cell::new(false),
@@ -365,6 +373,9 @@ struct AppState {
     video_seek: gtk::Scale,
     video_mute_btn: Button,
     video_loop_btn: Button,
+    video_speed_btn: Button,
+    video_audio_btn: Button,
+    video_sub_btn: Button,
     overflow_btn: Button,
     overflow_menu: gtk::Menu,
     nav_pill: Box,
@@ -3734,6 +3745,66 @@ fn draw_soft_shadow(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, ra
     }
 }
 
+fn draw_video_subtitle(cr: &gtk::cairo::Context, x: f64, y: f64, dw: f64, dh: f64, text: &str) {
+    cr.save().ok();
+    cr.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Bold);
+    cr.set_font_size(20.0);
+    let max_width = (dw * 0.82).max(120.0);
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut current = String::new();
+        for word in paragraph.split_whitespace() {
+            let candidate = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            let width = cr
+                .text_extents(&candidate)
+                .map(|extents| extents.width())
+                .unwrap_or(0.0);
+            if width > max_width && !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                current = word.to_string();
+            } else {
+                current = candidate;
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    if lines.is_empty() {
+        cr.restore().ok();
+        return;
+    }
+    let line_height = 27.0;
+    let padding_x = 14.0;
+    let padding_y = 8.0;
+    let mut box_width = 0.0_f64;
+    for line in &lines {
+        if let Ok(extents) = cr.text_extents(line) {
+            box_width = box_width.max(extents.width());
+        }
+    }
+    let box_height = lines.len() as f64 * line_height + padding_y * 2.0 - 5.0;
+    let box_x = x + (dw - box_width - padding_x * 2.0) * 0.5;
+    let box_y = y + dh - box_height - 22.0;
+    cr.set_source_rgba(8.0 / 255.0, 10.0 / 255.0, 14.0 / 255.0, 0.78);
+    rounded_rect_path(cr, box_x, box_y, box_width + padding_x * 2.0, box_height, 8.0);
+    let _ = cr.fill();
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    for (index, line) in lines.iter().enumerate() {
+        if let Ok(extents) = cr.text_extents(line) {
+            let line_x = x + (dw - extents.width()) * 0.5 - extents.x_bearing();
+            let line_y = box_y + padding_y + 20.0 + index as f64 * line_height;
+            let _ = cr.move_to(line_x, line_y);
+            let _ = cr.show_text(line);
+        }
+    }
+    cr.restore().ok();
+}
+
 fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
     let dark = preferences::is_dark();
     cr.save().ok();
@@ -3752,6 +3823,7 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
         cr.set_source_rgb(13.0 / 255.0, 16.0 / 255.0, 23.0 / 255.0);
         let _ = cr.fill();
         cr.restore().ok();
+        let mut frame_rect = None;
         if let Some(frame) = data.video_frame.borrow().clone() {
             let iw = f64::from(frame.width());
             let ih = f64::from(frame.height());
@@ -3762,6 +3834,7 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
             let dh = ih * scale;
             let x = (w - dw) * 0.5;
             let y = (h - 56.0 - dh) * 0.5;
+            frame_rect = Some((x, y, dw, dh));
             cr.save().ok();
             rounded_rect_path(cr, x, y, dw, dh, 8.0);
             cr.clip();
@@ -3770,6 +3843,11 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
             cr.set_source_pixbuf(&frame, 0.0, 0.0);
             let _ = cr.paint();
             cr.restore().ok();
+        }
+        if let Some(text) = data.video_subtitle_text.borrow().clone() {
+            if let Some((x, y, dw, dh)) = frame_rect {
+                draw_video_subtitle(cr, x, y, dw, dh, &text);
+            }
         }
         return;
     }
@@ -5584,6 +5662,18 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let video_loop_btn = Button::with_label("Loop");
     video_loop_btn.style_context().add_class("viewer-dock-btn");
     video_loop_btn.set_tooltip_text(Some("Loop video"));
+    let video_speed_btn = Button::with_label("1.0×");
+    video_speed_btn.style_context().add_class("viewer-dock-btn");
+    video_speed_btn.set_tooltip_text(Some("Playback speed"));
+    hide_initially(&video_speed_btn);
+    let video_audio_btn = Button::with_label("Audio");
+    video_audio_btn.style_context().add_class("viewer-dock-btn");
+    video_audio_btn.set_tooltip_text(Some("Audio track"));
+    hide_initially(&video_audio_btn);
+    let video_sub_btn = Button::with_label("CC");
+    video_sub_btn.style_context().add_class("viewer-dock-btn");
+    video_sub_btn.set_tooltip_text(Some("Subtitles"));
+    hide_initially(&video_sub_btn);
     let video_full = Button::with_label("⛶");
     video_full.style_context().add_class("viewer-dock-btn");
     video_full.set_tooltip_text(Some("Fullscreen (F11)"));
@@ -5592,6 +5682,9 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     video_dock.pack_start(&video_fwd, false, false, 0);
     video_dock.pack_start(&video_time_lbl, false, false, 4);
     video_dock.pack_start(&video_seek, true, true, 0);
+    video_dock.pack_start(&video_speed_btn, false, false, 0);
+    video_dock.pack_start(&video_audio_btn, false, false, 0);
+    video_dock.pack_start(&video_sub_btn, false, false, 0);
     video_dock.pack_start(&video_mute_btn, false, false, 0);
     video_dock.pack_start(&video_loop_btn, false, false, 0);
     video_dock.pack_start(&video_full, false, false, 0);
@@ -5710,6 +5803,9 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         video_seek: video_seek.clone(),
         video_mute_btn: video_mute_btn.clone(),
         video_loop_btn: video_loop_btn.clone(),
+        video_speed_btn: video_speed_btn.clone(),
+        video_audio_btn: video_audio_btn.clone(),
+        video_sub_btn: video_sub_btn.clone(),
         overflow_btn: overflow_btn.clone(),
         overflow_menu: overflow_menu.clone(),
         nav_pill,
@@ -5920,6 +6016,71 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
                 if loop_enabled {
                     st.video_loop_btn.style_context().add_class("active");
                 }
+            }
+        });
+        let st = state.clone();
+        video_speed_btn.connect_clicked(move |_| {
+            if let Some(player) = st.data.video_player.borrow().clone() {
+                const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+                let current = player.speed();
+                let next = SPEEDS
+                    .iter()
+                    .copied()
+                    .find(|value| *value > current + 1e-3)
+                    .unwrap_or(SPEEDS[0]);
+                player.set_speed(next);
+                let label = if (next - 1.0).abs() < 1e-3 {
+                    "1.0×".to_string()
+                } else {
+                    format!("{next:.2}×").replace("0×", "×")
+                };
+                st.video_speed_btn.set_label(&label);
+                st.video_speed_btn.set_tooltip_text(Some(&format!("Playback speed {next}x")));
+            }
+        });
+        let st = state.clone();
+        video_audio_btn.connect_clicked(move |_| {
+            if let Some(player) = st.data.video_player.borrow().clone() {
+                let tracks = st.data.video_audio_tracks.borrow().clone();
+                if tracks.is_empty() {
+                    return;
+                }
+                let current = player.audio_track();
+                let index = tracks
+                    .iter()
+                    .position(|track| track.ordinal == current)
+                    .unwrap_or(0);
+                let next = (index + 1) % tracks.len();
+                player.set_audio_track(tracks[next].ordinal);
+                st.video_audio_btn.set_label(&format!("Audio {}", next + 1));
+                st.video_audio_btn.set_tooltip_text(Some(&tracks[next].label));
+            }
+        });
+        let st = state.clone();
+        video_sub_btn.connect_clicked(move |_| {
+            if let Some(player) = st.data.video_player.borrow().clone() {
+                let tracks = st.data.video_subtitle_tracks.borrow().clone();
+                if tracks.is_empty() {
+                    return;
+                }
+                let current = st.data.video_subtitle_index.get();
+                let next = if current + 1 >= tracks.len() as isize { -1 } else { current + 1 };
+                st.data.video_subtitle_index.set(next);
+                if next < 0 {
+                    player.set_subtitles(Vec::new());
+                    *st.data.video_subtitle_text.borrow_mut() = None;
+                    st.video_sub_btn.set_label("CC");
+                    st.video_sub_btn.set_tooltip_text(Some("Subtitles off"));
+                    st.video_sub_btn.style_context().remove_class("active");
+                } else {
+                    let track = &tracks[next as usize];
+                    let cues = load_subtitle_cues(&player.path, &track.source);
+                    player.set_subtitles(cues);
+                    st.video_sub_btn.set_label(&format!("CC {}", next + 1));
+                    st.video_sub_btn.set_tooltip_text(Some(&track.label));
+                    st.video_sub_btn.style_context().add_class("active");
+                }
+                st.canvas.queue_draw();
             }
         });
         let st = state.clone();
@@ -6245,6 +6406,10 @@ impl AppState {
             player.pause();
         }
         *self.data.video_frame.borrow_mut() = None;
+        self.data.video_audio_tracks.borrow_mut().clear();
+        self.data.video_subtitle_tracks.borrow_mut().clear();
+        self.data.video_subtitle_index.set(-1);
+        *self.data.video_subtitle_text.borrow_mut() = None;
     }
 
     fn load_video_document(&self, path: &Path) {
@@ -6252,6 +6417,31 @@ impl AppState {
         match VideoPlayer::open(path) {
             Ok(player) => {
                 let player = Rc::new(player);
+                let (audio_tracks, subtitle_tracks) = crate::video::probe_streams(path);
+                *self.data.video_audio_tracks.borrow_mut() = audio_tracks;
+                *self.data.video_subtitle_tracks.borrow_mut() = subtitle_tracks;
+                self.data.video_subtitle_index.set(-1);
+                *self.data.video_subtitle_text.borrow_mut() = None;
+                let audio_count = self.data.video_audio_tracks.borrow().len();
+                let subtitle_count = self.data.video_subtitle_tracks.borrow().len();
+                if audio_count > 0 {
+                    reveal(&self.video_audio_btn);
+                    self.video_audio_btn.set_label("Audio 1");
+                    let label = self.data.video_audio_tracks.borrow()[0].label.clone();
+                    self.video_audio_btn.set_tooltip_text(Some(&label));
+                } else {
+                    self.video_audio_btn.set_visible(false);
+                }
+                if subtitle_count > 0 {
+                    reveal(&self.video_sub_btn);
+                    self.video_sub_btn.set_label("CC");
+                    self.video_sub_btn.set_tooltip_text(Some("Subtitles off"));
+                    self.video_sub_btn.style_context().remove_class("active");
+                } else {
+                    self.video_sub_btn.set_visible(false);
+                }
+                reveal(&self.video_speed_btn);
+                self.video_speed_btn.set_label("1.0×");
                 *self.data.video_player.borrow_mut() = Some(player.clone());
                 self.video_seek.set_range(0.0, player.duration().max(1.0));
                 self.video_seek.set_value(0.0);
@@ -6270,6 +6460,14 @@ impl AppState {
                         st.canvas.queue_draw();
                     }
                     let time = player.current_time();
+                    let subtitle = player.subtitle_at(time);
+                    {
+                        let mut slot = st.data.video_subtitle_text.borrow_mut();
+                        if *slot != subtitle {
+                            *slot = subtitle;
+                            st.canvas.queue_draw();
+                        }
+                    }
                     if !st.data.video_seeking.get() {
                         st.video_seek.set_value(time);
                     }
