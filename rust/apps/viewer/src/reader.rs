@@ -163,6 +163,84 @@ fn paper_colors(style: &BookStyle) -> ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8))
     }
 }
 
+pub type ReaderPos = (usize, usize);
+
+fn pos_le(a: ReaderPos, b: ReaderPos) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1)
+}
+
+pub fn hit_test(
+    w: f64,
+    h: f64,
+    style: &BookStyle,
+    pages: &[Vec<String>],
+    display_page: usize,
+    x: f64,
+    y: f64,
+) -> Option<ReaderPos> {
+    let (px, py, pw, ph) = book_geometry(w, h);
+    let (page, page_x) = if x >= px && x < px + pw {
+        (display_page, px)
+    } else if x >= px + pw && x < px + pw * 2.0 {
+        (display_page + 1, px + pw)
+    } else {
+        return None;
+    };
+    if y < py || y > py + ph {
+        return None;
+    }
+    let lines = pages.get(page)?;
+    if lines.is_empty() {
+        return Some((page, 0));
+    }
+    let margin = pw * style.margin_ratio;
+    let inner_w = (pw - margin * 2.0).max(80.0);
+    if x < page_x + margin - 8.0 || x > page_x + pw - margin + 8.0 {
+        return None;
+    }
+    let line_height = (style.font_size * 1.58).max(14.0);
+    let mut cursor = py + 58.0 + style.font_size;
+    for (index, line) in lines.iter().enumerate() {
+        let first_heading = page == 0 && index == 0 && !line.is_empty() && line.chars().count() <= 64;
+        let advance = if line.is_empty() {
+            line_height * 0.62
+        } else if first_heading {
+            let heading_size = (style.font_size * 1.55).clamp(21.0, 34.0);
+            line_height + heading_size * 0.55
+        } else {
+            line_height
+        };
+        if y <= cursor + advance || index + 1 == lines.len() {
+            return Some((page, index));
+        }
+        cursor += advance;
+    }
+    Some((page, lines.len().saturating_sub(1)))
+}
+
+pub fn selection_text(pages: &[Vec<String>], start: ReaderPos, end: ReaderPos) -> String {
+    let (start, end) = if pos_le(start, end) { (start, end) } else { (end, start) };
+    let mut out = Vec::new();
+    for page_index in start.0..=end.0.min(pages.len().saturating_sub(1)) {
+        let Some(lines) = pages.get(page_index) else { continue };
+        let first = if page_index == start.0 { start.1 } else { 0 };
+        let last = if page_index == end.0 { end.1 } else { lines.len().saturating_sub(1) };
+        for line in lines.iter().take(last + 1).skip(first) {
+            if !line.trim().is_empty() {
+                out.push(line.trim().to_string());
+            }
+        }
+    }
+    out.join(" ")
+}
+
+fn line_selected(page: usize, line: usize, selection: Option<(ReaderPos, ReaderPos)>) -> bool {
+    let Some((a, b)) = selection else { return false };
+    let pos = (page, line);
+    let (start, end) = if pos_le(a, b) { (a, b) } else { (b, a) };
+    pos_le(start, pos) && pos_le(pos, end)
+}
+
 fn draw_page_text(
     cr: &cairo::Context,
     page_x: f64,
@@ -176,6 +254,8 @@ fn draw_page_text(
     paper_text: (u8, u8, u8),
     paper_muted: (u8, u8, u8),
     first_page: bool,
+    page_index: usize,
+    selection: Option<(ReaderPos, ReaderPos)>,
 ) {
     let margin = page_w * style.margin_ratio;
     let inner_w = (page_w - margin * 2.0).max(80.0);
@@ -215,10 +295,15 @@ fn draw_page_text(
     );
     cr.set_font_size(style.font_size);
     let mut first = first_page;
-    for line in lines {
+    for (line_index, line) in lines.iter().enumerate() {
         if line.is_empty() {
             y += line_height * 0.62;
             continue;
+        }
+        if line_selected(page_index, line_index, selection) {
+            cr.set_source_rgba(0.0, 123.0 / 255.0, 1.0, 0.24);
+            cr.rectangle(page_x + margin - 4.0, y - style.font_size * 0.92, inner_w + 8.0, line_height * 1.12);
+            let _ = cr.fill();
         }
         if first && line.chars().count() <= 64 {
             cr.select_font_face(
@@ -298,6 +383,7 @@ pub fn draw_book(
     title: &str,
     page_index: usize,
     style: &BookStyle,
+    selection: Option<(ReaderPos, ReaderPos)>,
 ) {
     // Stage backdrop, with the window's bottom corner radius so the window
     // keeps identical rounded corners whether side panels are open or not.
@@ -382,6 +468,8 @@ pub fn draw_book(
         paper_text,
         paper_muted,
         page_index == 0,
+        page_index,
+        selection,
     );
     if has_right {
         draw_page_text(
@@ -397,6 +485,8 @@ pub fn draw_book(
             paper_text,
             paper_muted,
             false,
+            page_index + 1,
+            selection,
         );
     }
 
@@ -455,12 +545,13 @@ pub fn draw_book_transition(
     to_page: usize,
     progress: f64,
     style: &BookStyle,
+    selection: Option<(ReaderPos, ReaderPos)>,
 ) {
     let t = progress.clamp(0.0, 1.0);
     let left = pages.get(from_page).cloned().unwrap_or_default();
     let right = pages.get(to_page + 1).cloned().unwrap_or_default();
     let base = vec![left, right];
-    draw_book(cr, w, h, &base, title, 0, style);
+    draw_book(cr, w, h, &base, title, 0, style, selection);
     if t <= 0.0 || t >= 1.0 {
         return;
     }
@@ -512,6 +603,8 @@ pub fn draw_book_transition(
         paper_text,
         paper_muted,
         first_page,
+        if t <= 0.5 { from_page + 1 } else { to_page },
+        selection,
     );
     cr.restore().ok();
 

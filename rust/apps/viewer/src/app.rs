@@ -18,7 +18,7 @@ use crate::view_math::{
     clamp_pan, clamp_zoom, collect_neighbors, fit_scale, format_bytes, step_index,
 };
 use finn_ui::{
-    glass::{rounded_rect_path, GlassWindow, WindowControlsPill},
+    glass::{rounded_rect_path, GlassWindow},
     gtk::{
         prelude::{CellLayoutExt, GtkListStoreExtManual},
         self, gdk, glib, prelude::*, Align, Box, Button, CellRendererText,
@@ -183,6 +183,11 @@ struct ViewerData {
     chapters: RefCell<Vec<Chapter>>,
     chapter_index: Cell<usize>,
     csv: RefCell<Option<CsvTable>>,
+    sheets: RefCell<Vec<crate::sheet::SheetData>>,
+    sheet_index: Cell<usize>,
+    sheet_selection: Cell<Option<(usize, usize, usize, usize)>>,
+    sheet_dragging: Cell<bool>,
+    sheet_scroll: Cell<(f64, f64)>,
     sidebar_visible: Cell<bool>,
     tools_visible: Cell<bool>,
     render_busy: Cell<bool>,
@@ -209,6 +214,10 @@ struct ViewerData {
     reader_text: RefCell<String>,
     reader_title: RefCell<String>,
     reader_pages: RefCell<Vec<Vec<String>>>,
+    reader_sel_start: Cell<Option<(usize, usize)>>,
+    reader_sel_end: Cell<Option<(usize, usize)>>,
+    reader_selection_text: RefCell<String>,
+    reader_selecting: Cell<bool>,
     reader_page: Cell<usize>,
     reader_flip_active: Cell<bool>,
     reader_flip_progress: Cell<f64>,
@@ -222,6 +231,8 @@ struct ViewerData {
     present_controls_visible: Cell<bool>,
     present_controls_timer: RefCell<Option<glib::SourceId>>,
     video_seeking: Cell<bool>,
+    video_controls_visible: Cell<bool>,
+    video_controls_timer: RefCell<Option<glib::SourceId>>,
 }
 
 impl Default for ViewerData {
@@ -294,6 +305,11 @@ impl Default for ViewerData {
             chapters: RefCell::new(Vec::new()),
             chapter_index: Cell::new(0),
             csv: RefCell::new(None),
+            sheets: RefCell::new(Vec::new()),
+            sheet_index: Cell::new(0),
+            sheet_selection: Cell::new(None),
+            sheet_dragging: Cell::new(false),
+            sheet_scroll: Cell::new((0.0, 0.0)),
             sidebar_visible: Cell::new(false),
             tools_visible: Cell::new(false),
             render_busy: Cell::new(false),
@@ -320,6 +336,10 @@ impl Default for ViewerData {
             reader_text: RefCell::new(String::new()),
             reader_title: RefCell::new(String::new()),
             reader_pages: RefCell::new(Vec::new()),
+            reader_sel_start: Cell::new(None),
+            reader_sel_end: Cell::new(None),
+            reader_selection_text: RefCell::new(String::new()),
+            reader_selecting: Cell::new(false),
             reader_page: Cell::new(0),
             reader_flip_active: Cell::new(false),
             reader_flip_progress: Cell::new(1.0),
@@ -333,6 +353,8 @@ impl Default for ViewerData {
             present_controls_visible: Cell::new(false),
             present_controls_timer: RefCell::new(None),
             video_seeking: Cell::new(false),
+            video_controls_visible: Cell::new(true),
+            video_controls_timer: RefCell::new(None),
         }
     }
 }
@@ -405,6 +427,7 @@ struct AppState {
     stage_prev_btn: Button,
     stage_next_btn: Button,
     video_dock: Box,
+    video_center_btn: Button,
     video_settings_card: Box,
     video_settings_body: Box,
     video_play_btn: Button,
@@ -1052,7 +1075,6 @@ impl AppState {
             kind,
             DocumentKind::Pdf
                 | DocumentKind::Word
-                | DocumentKind::Sheet
                 | DocumentKind::Slides
                 | DocumentKind::Epub
         );
@@ -1065,8 +1087,8 @@ impl AppState {
         match kind {
             DocumentKind::Image => self.load_image(&path),
             DocumentKind::Pdf
-            | DocumentKind::Word
-            | DocumentKind::Sheet => self.open_engine_document(&path, kind),
+            | DocumentKind::Word => self.open_engine_document(&path, kind),
+            DocumentKind::Sheet => self.load_sheet_document(&path, kind),
             DocumentKind::Slides => {
                 let ext = path
                     .extension()
@@ -1082,7 +1104,7 @@ impl AppState {
             DocumentKind::Text | DocumentKind::Markdown | DocumentKind::Html => {
                 self.load_text_document(&path, kind)
             }
-            DocumentKind::Csv => self.load_csv_document(&path),
+            DocumentKind::Csv => self.load_sheet_document(&path, kind),
             DocumentKind::Epub => self.load_epub_document(&path),
             DocumentKind::Video => self.load_video_document(&path),
             DocumentKind::Unsupported => {
@@ -1113,6 +1135,11 @@ impl AppState {
         *self.data.page_images.borrow_mut() = Vec::new();
         *self.data.chapters.borrow_mut() = Vec::new();
         *self.data.csv.borrow_mut() = None;
+        *self.data.sheets.borrow_mut() = Vec::new();
+        self.data.sheet_index.set(0);
+        self.data.sheet_selection.set(None);
+        self.data.sheet_dragging.set(false);
+        self.data.sheet_scroll.set((0.0, 0.0));
         *self.data.redact_marks.borrow_mut() = Vec::new();
         *self.data.annotations.borrow_mut() = Vec::new();
         *self.data.form_fields.borrow_mut() = Vec::new();
@@ -1343,6 +1370,25 @@ impl AppState {
         }
     }
 
+    fn load_sheet_document(&self, path: &Path, kind: DocumentKind) {
+        match crate::sheet::load(path, kind) {
+            Ok(sheets) => {
+                *self.data.sheets.borrow_mut() = sheets;
+                self.data.sheet_index.set(0);
+                self.data.sheet_selection.set(Some((0, 0, 0, 0)));
+                self.data.sheet_scroll.set((0.0, 0.0));
+                self.canvas.set_visible(true);
+                self.hide_notice();
+                self.update_nav_controls();
+                self.canvas.queue_draw();
+            }
+            Err(error) => {
+                self.show_notice("Cannot read this spreadsheet", &error);
+                self.dims_lbl.set_text(kind.label());
+            }
+        }
+    }
+
     fn load_csv_document(&self, path: &Path) {
         match content::load_csv(path) {
             Ok(table) => {
@@ -1545,7 +1591,40 @@ impl AppState {
         if let Some(cached) = self.data.page_texts.borrow().get(&page).cloned() {
             return Some(cached);
         }
-        let result = self.engine.borrow_mut().text(page).ok()?;
+        let mut result = self.engine.borrow_mut().text(page).ok()?;
+        if result.boxes.is_empty()
+            && self.data.kind.get() == DocumentKind::Slides
+            && !result.text.trim().is_empty()
+        {
+            let (pw, ph) = self
+                .data
+                .pages
+                .borrow()
+                .get(page)
+                .map(|size| (size.width, size.height))
+                .unwrap_or((960.0, 540.0));
+            let lines: Vec<&str> = result
+                .text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            let count = lines.len().max(1) as f64;
+            let line_h = ((ph * 0.72) / count).clamp(18.0, 42.0);
+            let mut y = ph * 0.14;
+            for line in lines {
+                let width = (line.chars().count() as f64 * line_h * 0.52)
+                    .clamp(pw * 0.18, pw * 0.84);
+                result.boxes.push(TextBox {
+                    text: line.to_string(),
+                    x: pw * 0.08,
+                    y,
+                    w: width,
+                    h: line_h * 0.86,
+                });
+                y += line_h;
+            }
+        }
         self.data.page_texts.borrow_mut().insert(page, result.clone());
         Some(result)
     }
@@ -1610,6 +1689,18 @@ impl AppState {
                 self.update_chapter_view();
                 self.refresh_sidebar();
                 self.update_nav_controls();
+            }
+        } else if matches!(self.data.kind.get(), DocumentKind::Sheet | DocumentKind::Csv) {
+            let count = self.data.sheets.borrow().len();
+            if count > 1 {
+                let current = self.data.sheet_index.get().min(count - 1);
+                if let Some(index) = step_index(current, count, delta) {
+                    self.data.sheet_index.set(index);
+                    self.data.sheet_selection.set(None);
+                    self.data.sheet_scroll.set((0.0, 0.0));
+                    self.update_nav_controls();
+                    self.canvas.queue_draw();
+                }
             }
         } else if self.data.kind.get().is_paged() {
             self.step_page(delta);
@@ -1799,6 +1890,60 @@ impl AppState {
     }
 
     fn copy_selection(&self) {
+        if self.is_reader_kind() {
+            let text = if self.reader_book_active() {
+                let start = self.data.reader_sel_start.get();
+                let end = self.data.reader_sel_end.get();
+                if let (Some(a), Some(b)) = (start, end) {
+                    let pages = self.data.reader_pages.borrow();
+                    crate::reader::selection_text(&pages, a, b)
+                } else {
+                    self.data.reader_selection_text.borrow().clone()
+                }
+            } else {
+                let buffer = self.text_view.buffer().expect("text view buffer");
+                if let Some((start, end)) = buffer.selection_bounds() {
+                    buffer
+                        .text(&start, &end, false)
+                        .map(|value| value.to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            };
+            if !text.trim().is_empty() {
+                gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(text.trim());
+            }
+            return;
+        }
+        if matches!(self.data.kind.get(), DocumentKind::Sheet | DocumentKind::Csv) {
+            let sheets = self.data.sheets.borrow();
+            let index = self.data.sheet_index.get().min(sheets.len().saturating_sub(1));
+            if let Some(sheet) = sheets.get(index) {
+                let selection = self.data.sheet_selection.get().unwrap_or((
+                    0, 0, sheet.max_row.min(200), sheet.max_col.min(60),
+                ));
+                let (r0, c0, r1, c1) = (
+                    selection.0.min(selection.2),
+                    selection.1.min(selection.3),
+                    selection.0.max(selection.2),
+                    selection.1.max(selection.3),
+                );
+                let mut lines = Vec::new();
+                for row in r0..=r1 {
+                    let mut cols = Vec::new();
+                    for col in c0..=c1 {
+                        cols.push(sheet.get(row, col).unwrap_or(""));
+                    }
+                    lines.push(cols.join("\t"));
+                }
+                let text = lines.join("\n");
+                if !text.trim().is_empty() {
+                    gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&text);
+                }
+            }
+            return;
+        }
         if self.data.kind.get().is_paged() {
             let boxes = self.data.selected_boxes.borrow();
             if !boxes.is_empty() {
@@ -2113,6 +2258,7 @@ impl AppState {
             self.stage_prev_btn.set_visible(false);
             self.stage_next_btn.set_visible(false);
             self.video_dock.set_visible(false);
+            self.video_center_btn.set_visible(false);
             self.video_settings_card.set_visible(false);
             self.reader_area.set_visible(false);
             self.text_scroll.set_visible(false);
@@ -2132,25 +2278,28 @@ impl AppState {
         let structured = paged || kind == DocumentKind::Epub;
         let text_like = kind.is_text_like() || kind == DocumentKind::Epub;
         self.hud.set_visible(false);
-        self.video_dock
-            .set_visible(kind == DocumentKind::Video && !self.data.slideshow_active.get());
-        if kind == DocumentKind::Video {
+        let video_active = kind == DocumentKind::Video && !self.data.slideshow_active.get();
+        let video_playing = self
+            .data
+            .video_player
+            .borrow()
+            .as_ref()
+            .map(|player| player.is_playing())
+            .unwrap_or(false);
+        let video_controls = self.data.video_controls_visible.get() || !video_playing;
+        self.video_dock.set_visible(video_active && video_controls);
+        if video_active && video_controls {
             self.video_dock.show_all();
         }
+        self.video_center_btn.set_visible(video_active && !video_playing);
         self.video_settings_card
             .set_visible(kind == DocumentKind::Video && self.data.tools_visible.get());
         self.gallery_strip.set_visible(false);
         if has_image && self.data.gallery.borrow().len() > 1 && !self.data.slideshow_active.get() {
             reveal(&self.gallery_strip);
         }
-        let show_stage_nav = has_image && self.data.gallery.borrow().len() > 1
-            && !self.data.slideshow_active.get();
-        self.stage_prev_btn.set_visible(show_stage_nav);
-        self.stage_next_btn.set_visible(show_stage_nav);
-        if show_stage_nav {
-            reveal(&self.stage_prev_btn);
-            reveal(&self.stage_next_btn);
-        }
+        self.stage_prev_btn.set_visible(false);
+        self.stage_next_btn.set_visible(false);
         let reader_book = self.reader_book_active();
         let reader_page_count = self.data.reader_pages.borrow().len().max(1);
         let reader_page = self.data.reader_page.get().min(reader_page_count.saturating_sub(1));
@@ -2206,7 +2355,10 @@ impl AppState {
         self.print_btn.set_visible(has_image || paged);
         self.print_btn.set_sensitive(has_image || paged);
         self.info_btn.set_visible(true);
-        let show_nav = has_image || paged || reader_book || (kind == DocumentKind::Epub && chapters > 0);
+        let paged_multi = paged && page_count > 1 && !reader_book;
+        let reader_multi = reader_book && reader_page_count > 1;
+        let chapter_multi = kind == DocumentKind::Epub && chapters > 1 && !reader_book;
+        let show_nav = has_image || paged_multi || reader_multi || chapter_multi;
         self.nav_pill.set_visible(show_nav);
         let show_zoom = has_image || paged;
         self.zoom_pill.set_visible(show_zoom);
@@ -2216,11 +2368,11 @@ impl AppState {
         self.fit_btn.set_visible(show_zoom);
         self.rot_l_btn.set_visible(has_image);
         self.rot_r_btn.set_visible(has_image);
-        self.prev_btn.set_visible(has_image || paged || reader_book || (kind == DocumentKind::Epub && chapters > 0));
-        self.next_btn.set_visible(has_image || paged || reader_book || (kind == DocumentKind::Epub && chapters > 0));
-        self.page_entry.set_visible(paged && page_count > 0 && !reader_book);
-        self.page_total.set_visible((paged && page_count > 0 && !reader_book) || reader_book);
-        let two_page_visible = paged && page_count > 1 && kind != DocumentKind::Slides;
+        self.prev_btn.set_visible(!has_image && (paged_multi || reader_multi || chapter_multi));
+        self.next_btn.set_visible(!has_image && (paged_multi || reader_multi || chapter_multi));
+        self.page_entry.set_visible(paged_multi);
+        self.page_total.set_visible(paged_multi || reader_multi);
+        let two_page_visible = paged && page_count > 1 && kind != DocumentKind::Slides && !reader_book;
         self.two_page_btn.set_visible(two_page_visible);
         self.two_page_btn.style_context().remove_class("active");
         if two_page_visible && self.data.two_page.get() {
@@ -2264,7 +2416,7 @@ impl AppState {
                 self.page_entry
                     .set_text(&(self.data.current_page.get() + 1).to_string());
             }
-            self.page_total.set_text(&format!("of {page_count}"));
+            self.page_total.set_text(&format!("/ {page_count}"));
         } else {
             self.page_total.set_text("");
         }
@@ -2337,6 +2489,12 @@ impl AppState {
             .unwrap_or("Viewer")
             .to_string();
         self.filename_lbl.set_text(&title);
+        self.top_eb.queue_resize();
+        let top = self.top_eb.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(30), move || {
+            top.queue_resize();
+            top.queue_draw();
+        });
     }
 
     fn refresh_sidebar(&self) {
@@ -2576,6 +2734,49 @@ impl AppState {
         }
     }
 
+    fn show_video_controls(&self) {
+        if self.data.kind.get() != DocumentKind::Video {
+            return;
+        }
+        self.data.video_controls_visible.set(true);
+        if !self.data.slideshow_active.get() {
+            reveal(&self.video_dock);
+        }
+        let playing = self
+            .data
+            .video_player
+            .borrow()
+            .as_ref()
+            .map(|player| player.is_playing())
+            .unwrap_or(false);
+        if !playing {
+            self.video_center_btn.set_visible(true);
+        }
+        if let Some(id) = self.data.video_controls_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if !playing {
+            return;
+        }
+        let st = self.clone();
+        let id = glib::timeout_add_local(std::time::Duration::from_millis(2800), move || {
+            let still_playing = st
+                .data
+                .video_player
+                .borrow()
+                .as_ref()
+                .map(|player| player.is_playing())
+                .unwrap_or(false);
+            if still_playing && st.data.kind.get() == DocumentKind::Video {
+                st.data.video_controls_visible.set(false);
+                st.video_dock.set_visible(false);
+            }
+            *st.data.video_controls_timer.borrow_mut() = None;
+            glib::ControlFlow::Break
+        });
+        *self.data.video_controls_timer.borrow_mut() = Some(id);
+    }
+
     fn toggle_video_settings(&self) {
         let visible = !self.data.tools_visible.get();
         self.data.tools_visible.set(visible);
@@ -2745,6 +2946,12 @@ fn round_tool_button(label: &str, tip: &str) -> Button {
     button
 }
 
+fn flat_window_button(label: &str, tip: &str) -> Button {
+    let button = tool_button(label, tip);
+    button.style_context().add_class("viewer-window-btn");
+    button
+}
+
 fn player_section(text: &str) -> Label {
     let label = Label::new(Some(text));
     label.set_xalign(0.0);
@@ -2781,28 +2988,6 @@ fn player_select_button(label: &str) -> Button {
     row.pack_start(&chevron, false, false, 0);
     button.add(&row);
     button
-}
-
-fn viewer_logo() -> DrawingArea {
-    let area = DrawingArea::new();
-    area.set_size_request(24, 24);
-    area.set_valign(Align::Center);
-    area.style_context().add_class("viewer-app-icon");
-    area.connect_draw(|_, cr| {
-        rounded_rect_path(cr, 1.0, 1.0, 22.0, 22.0, 6.0);
-        cr.set_source_rgb(0.0, 123.0 / 255.0, 1.0);
-        let _ = cr.fill();
-        rounded_rect_path(cr, 6.5, 4.5, 11.0, 15.0, 2.0);
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        let _ = cr.fill();
-        cr.set_source_rgb(0.0, 123.0 / 255.0, 1.0);
-        for y in [8.0, 11.0, 14.0] {
-            rounded_rect_path(cr, 8.5, y, 7.0, 1.5, 0.75);
-            let _ = cr.fill();
-        }
-        glib::Propagation::Proceed
-    });
-    area
 }
 
 fn reading_icon_button() -> Button {
@@ -3255,7 +3440,10 @@ impl AppState {
                 player.volume.set(value / 100.0);
                 if value > 0.0 && player.muted.get() {
                     player.muted.set(false);
-                    st.video_mute_btn.set_label("Vol");
+                    st.video_mute_btn.set_image(Some(&gtk::Image::from_icon_name(
+                        Some("audio-volume-high-symbolic"),
+                        gtk::IconSize::Menu,
+                    )));
                     st.video_mute_btn.style_context().remove_class("active");
                 }
             }
@@ -4526,9 +4714,9 @@ fn draw_page_overlay(
                     item.w * layout.scale,
                     item.h * layout.scale,
                 );
-                set_rgba(cr, (0, 102, 219, 255), 0.22);
+                set_rgba(cr, (0, 102, 219, 255), 0.30);
                 let _ = cr.fill_preserve();
-                set_rgba(cr, (0, 102, 219, 255), 0.75);
+                set_rgba(cr, (0, 102, 219, 255), 0.90);
                 cr.set_line_width(1.0);
                 let _ = cr.stroke();
             }
@@ -4630,7 +4818,7 @@ fn draw_soft_shadow(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, ra
     }
 }
 
-fn draw_video_subtitle(cr: &gtk::cairo::Context, x: f64, y: f64, dw: f64, dh: f64, text: &str) {
+fn draw_video_subtitle(cr: &gtk::cairo::Context, x: f64, y: f64, dw: f64, dh: f64, text: &str, bottom_offset: f64) {
     cr.save().ok();
     cr.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Bold);
     cr.set_font_size(20.0);
@@ -4674,7 +4862,7 @@ fn draw_video_subtitle(cr: &gtk::cairo::Context, x: f64, y: f64, dw: f64, dh: f6
     }
     let box_height = lines.len() as f64 * line_height + padding_y * 2.0 - 5.0;
     let box_x = x + (dw - box_width - padding_x * 2.0) * 0.5;
-    let box_y = y + dh - box_height - 22.0;
+    let box_y = y + dh - box_height - bottom_offset;
     cr.set_source_rgba(8.0 / 255.0, 10.0 / 255.0, 14.0 / 255.0, 0.78);
     rounded_rect_path(cr, box_x, box_y, box_width + padding_x * 2.0, box_height, 8.0);
     let _ = cr.fill();
@@ -4717,6 +4905,368 @@ fn draw_presentation(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData
     }
 }
 
+const SHEET_HEADER_W: f64 = 54.0;
+const SHEET_HEADER_H: f64 = 28.0;
+const SHEET_ROW_H: f64 = 26.0;
+const SHEET_TABS_H: f64 = 34.0;
+
+fn sheet_column_widths(sheet: &crate::sheet::SheetData, available: f64) -> Vec<f64> {
+    let used = (sheet.max_col + 1).max(10);
+    let mut widths = Vec::new();
+    for col in 0..used.min(160) {
+        let mut chars = 3usize;
+        for row in 0..=sheet.max_row.min(160) {
+            if let Some(text) = sheet.get(row, col) {
+                chars = chars.max(text.chars().count().min(30));
+            }
+        }
+        widths.push((chars as f64 * 7.2 + 22.0).clamp(78.0, 270.0));
+    }
+    while widths.iter().sum::<f64>() < available + 240.0 && widths.len() < 200 {
+        widths.push(104.0);
+    }
+    widths
+}
+
+fn sheet_tab_rects(sheets: &[crate::sheet::SheetData], w: f64, h: f64) -> Vec<(usize, f64, f64)> {
+    let mut rects = Vec::new();
+    let mut x = 12.0;
+    for (index, sheet) in sheets.iter().enumerate() {
+        let chars = sheet.name.chars().count().min(22) as f64;
+        let tab_w = (chars * 7.0 + 30.0).clamp(76.0, 190.0);
+        if x + tab_w > w - 8.0 {
+            break;
+        }
+        rects.push((index, x, tab_w));
+        x += tab_w + 4.0;
+    }
+    let _ = h;
+    rects
+}
+
+fn sheet_tab_at(
+    sheets: &[crate::sheet::SheetData],
+    w: f64,
+    h: f64,
+    x: f64,
+    y: f64,
+) -> Option<usize> {
+    if y < h - SHEET_TABS_H {
+        return None;
+    }
+    for (index, left, width) in sheet_tab_rects(sheets, w, h) {
+        if x >= left && x <= left + width {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn sheet_cell_at(
+    sheet: &crate::sheet::SheetData,
+    w: f64,
+    h: f64,
+    scroll: (f64, f64),
+    x: f64,
+    y: f64,
+) -> Option<(usize, usize)> {
+    if x < SHEET_HEADER_W || y < SHEET_HEADER_H || y >= h - SHEET_TABS_H {
+        return None;
+    }
+    let widths = sheet_column_widths(sheet, (w - SHEET_HEADER_W).max(100.0));
+    let mut col = 0usize;
+    let mut cursor = SHEET_HEADER_W - scroll.0;
+    for width in widths.iter().take(200) {
+        if cursor + width > x {
+            if x >= cursor && cursor + width > SHEET_HEADER_W {
+                break;
+            }
+        }
+        cursor += width;
+        col += 1;
+    }
+    if col >= widths.len() {
+        return None;
+    }
+    let first_row = (scroll.1 / SHEET_ROW_H).floor().max(0.0) as usize;
+    let row_top = SHEET_HEADER_H + first_row as f64 * SHEET_ROW_H - scroll.1;
+    let row = first_row + ((y - row_top) / SHEET_ROW_H).floor().max(0.0) as usize;
+    Some((row, col))
+}
+
+fn sheet_col_letter(mut col: usize) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push((b'A' + (col % 26) as u8) as char);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    out.iter().rev().collect()
+}
+
+fn draw_sheet_grid(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
+    let dark = preferences::is_dark();
+    let sheets = data.sheets.borrow();
+    cr.save().ok();
+    stage_path(cr, w, h, 12.0, 12.0);
+    cr.clip();
+    if dark {
+        cr.set_source_rgb(20.0 / 255.0, 24.0 / 255.0, 32.0 / 255.0);
+    } else {
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+    }
+    let _ = cr.paint();
+    if sheets.is_empty() {
+        cr.restore().ok();
+        return;
+    }
+    let index = data.sheet_index.get().min(sheets.len() - 1);
+    let sheet = &sheets[index];
+    let scroll = data.sheet_scroll.get();
+    let grid_w = (w - SHEET_HEADER_W).max(1.0);
+    let grid_h = (h - SHEET_HEADER_H - SHEET_TABS_H).max(1.0);
+    let widths = sheet_column_widths(sheet, grid_w.max(100.0));
+    let (bg, header_bg, line, text, muted, accent) = if dark {
+        (
+            (20.0 / 255.0, 24.0 / 255.0, 32.0 / 255.0),
+            (28.0 / 255.0, 33.0 / 255.0, 44.0 / 255.0),
+            (48.0 / 255.0, 55.0 / 255.0, 68.0 / 255.0),
+            (232.0 / 255.0, 238.0 / 255.0, 246.0 / 255.0),
+            (152.0 / 255.0, 162.0 / 255.0, 178.0 / 255.0),
+            (59.0 / 255.0, 155.0 / 255.0, 255.0 / 255.0),
+        )
+    } else {
+        (
+            (1.0, 1.0, 1.0),
+            (244.0 / 255.0, 246.0 / 255.0, 249.0 / 255.0),
+            (222.0 / 255.0, 227.0 / 255.0, 234.0 / 255.0),
+            (28.0 / 255.0, 36.0 / 255.0, 48.0 / 255.0),
+            (108.0 / 255.0, 118.0 / 255.0, 132.0 / 255.0),
+            (10.0 / 255.0, 124.0 / 255.0, 255.0 / 255.0),
+        )
+    };
+    cr.set_source_rgb(bg.0, bg.1, bg.2);
+    let _ = cr.paint();
+
+    let selection = data.sheet_selection.get();
+    let normalized = selection.map(|(r0, c0, r1, c1)| (r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1)));
+    let active = selection.map(|(r0, c0, _, _)| (r0, c0));
+
+    // Grid content, clipped below the sticky headers.
+    cr.save().ok();
+    cr.rectangle(SHEET_HEADER_W, SHEET_HEADER_H, grid_w, grid_h);
+    cr.clip();
+
+    let mut col_positions: Vec<(usize, f64, f64)> = Vec::new();
+    let mut cursor = SHEET_HEADER_W - scroll.0;
+    for (col, width) in widths.iter().enumerate() {
+        if cursor + width > SHEET_HEADER_W && cursor < w {
+            col_positions.push((col, cursor, *width));
+        }
+        cursor += width;
+        if cursor > w + 120.0 {
+            break;
+        }
+    }
+
+    let first_row = (scroll.1 / SHEET_ROW_H).floor().max(0.0) as usize;
+    let row_y_start = SHEET_HEADER_H + first_row as f64 * SHEET_ROW_H - scroll.1;
+    let visible_rows = ((grid_h - row_y_start + SHEET_HEADER_H) / SHEET_ROW_H).ceil().max(1.0) as usize + 1;
+    let last_row = first_row + visible_rows;
+
+    cr.select_font_face("Fixel Display", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Normal);
+    cr.set_font_size(12.0);
+
+    // Selection wash.
+    if let Some((r0, c0, r1, c1)) = normalized {
+        for (col, cx, cw) in &col_positions {
+            if *col < c0 || *col > c1 {
+                continue;
+            }
+            for row in first_row..=last_row.min(r1).max(r0) {
+                if row < r0 || row > r1 {
+                    continue;
+                }
+                let cy = row_y_start + (row - first_row) as f64 * SHEET_ROW_H;
+                cr.set_source_rgba(accent.0, accent.1, accent.2, 0.14);
+                cr.rectangle(*cx, cy, *cw, SHEET_ROW_H);
+                let _ = cr.fill();
+            }
+        }
+    }
+
+    // Cells and grid lines.
+    for (col, cx, cw) in &col_positions {
+        let col_num = *col;
+        for row in first_row..=last_row {
+            let cy = row_y_start + (row - first_row) as f64 * SHEET_ROW_H;
+            if cy + SHEET_ROW_H < SHEET_HEADER_H || cy > h {
+                continue;
+            }
+            cr.set_source_rgba(line.0, line.1, line.2, if dark { 0.75 } else { 1.0 });
+            cr.set_line_width(1.0);
+            cr.move_to(*cx + *cw, cy);
+            cr.line_to(*cx + *cw, cy + SHEET_ROW_H);
+            cr.move_to(*cx, cy + SHEET_ROW_H);
+            cr.line_to(*cx + *cw, cy + SHEET_ROW_H);
+            let _ = cr.stroke();
+            if let Some(value) = sheet.get(row, col_num) {
+                if value.is_empty() {
+                    continue;
+                }
+                cr.save().ok();
+                cr.rectangle(*cx + 2.0, cy, (*cw - 5.0).max(4.0), SHEET_ROW_H - 1.0);
+                cr.clip();
+                cr.set_source_rgb(text.0, text.1, text.2);
+                cr.select_font_face("Fixel Display", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Normal);
+                cr.set_font_size(12.0);
+                let numeric = value.trim().parse::<f64>().is_ok();
+                let baseline = cy + 17.5;
+                if numeric {
+                    let width = cr.text_extents(value).map(|e| e.width()).unwrap_or(0.0);
+                    let _ = cr.move_to(*cx + *cw - 9.0 - width, baseline);
+                } else {
+                    let _ = cr.move_to(*cx + 8.0, baseline);
+                }
+                let _ = cr.show_text(value);
+                cr.restore().ok();
+            }
+        }
+    }
+
+    // Active cell outline and selection range border.
+    if let Some((r0, c0, r1, c1)) = normalized {
+        if let Some((_, cx, cw)) = col_positions.iter().find(|(col, _, _)| *col == c0) {
+            let cy = row_y_start + (r0.saturating_sub(first_row)) as f64 * SHEET_ROW_H;
+            if r0 >= first_row {
+                cr.set_source_rgb(accent.0, accent.1, accent.2);
+                cr.set_line_width(2.0);
+                cr.rectangle(*cx + 1.0, cy + 1.0, *cw - 2.0, SHEET_ROW_H - 2.0);
+                let _ = cr.stroke();
+            }
+        }
+        let range_left = col_positions.iter().find(|(col, _, _)| *col == c0).map(|(_, x, _)| *x);
+        let right_entry = col_positions
+            .iter()
+            .rev()
+            .find(|(col, _, _)| *col <= c1)
+            .map(|(col, x, cw)| (*col, *x + *cw));
+        if let (Some(left), Some((right_col, right))) = (range_left, right_entry) {
+            if r1 >= first_row {
+                let top = row_y_start + (r0.saturating_sub(first_row)) as f64 * SHEET_ROW_H;
+                let bottom = row_y_start + (r1 - first_row) as f64 * SHEET_ROW_H + SHEET_ROW_H;
+                if right_col >= c0 {
+                    cr.set_source_rgba(accent.0, accent.1, accent.2, 0.85);
+                    cr.set_line_width(1.2);
+                    cr.rectangle(left, top, (right - left).max(1.0), (bottom - top).max(1.0));
+                    let _ = cr.stroke();
+                }
+            }
+        }
+    }
+    cr.restore().ok();
+
+    // Sticky column header.
+    cr.set_source_rgb(header_bg.0, header_bg.1, header_bg.2);
+    cr.rectangle(0.0, 0.0, w, SHEET_HEADER_H);
+    let _ = cr.fill();
+    cr.save().ok();
+    cr.rectangle(SHEET_HEADER_W, 0.0, grid_w, SHEET_HEADER_H);
+    cr.clip();
+    for (col, cx, cw) in &col_positions {
+        if normalized.map(|(_, c0, _, c1)| *col >= c0 && *col <= c1).unwrap_or(false) {
+            cr.set_source_rgba(accent.0, accent.1, accent.2, 0.13);
+            cr.rectangle(*cx, 0.0, *cw, SHEET_HEADER_H);
+            let _ = cr.fill();
+        }
+        cr.set_source_rgb(muted.0, muted.1, muted.2);
+        cr.set_line_width(1.0);
+        cr.move_to(*cx + *cw, 0.0);
+        cr.line_to(*cx + *cw, SHEET_HEADER_H);
+        let _ = cr.stroke();
+        cr.set_source_rgb(muted.0, muted.1, muted.2);
+        cr.set_font_size(11.0);
+        let label = sheet_col_letter(*col);
+        let tw = cr.text_extents(&label).map(|e| e.width()).unwrap_or(0.0);
+        let _ = cr.move_to(*cx + (*cw - tw) * 0.5, SHEET_HEADER_H - 9.0);
+        let _ = cr.show_text(&label);
+    }
+    cr.restore().ok();
+
+    // Sticky row header.
+    cr.set_source_rgb(header_bg.0, header_bg.1, header_bg.2);
+    cr.rectangle(0.0, SHEET_HEADER_H, SHEET_HEADER_W, grid_h);
+    let _ = cr.fill();
+    cr.save().ok();
+    cr.rectangle(0.0, SHEET_HEADER_H, SHEET_HEADER_W, grid_h);
+    cr.clip();
+    for row in first_row..=last_row {
+        let cy = row_y_start + (row - first_row) as f64 * SHEET_ROW_H;
+        if normalized.map(|(r0, _, r1, _)| row >= r0 && row <= r1).unwrap_or(false) {
+            cr.set_source_rgba(accent.0, accent.1, accent.2, 0.13);
+            cr.rectangle(0.0, cy, SHEET_HEADER_W, SHEET_ROW_H);
+            let _ = cr.fill();
+        }
+        cr.set_source_rgb(muted.0, muted.1, muted.2);
+        cr.set_line_width(1.0);
+        cr.move_to(0.0, cy + SHEET_ROW_H);
+        cr.line_to(SHEET_HEADER_W, cy + SHEET_ROW_H);
+        let _ = cr.stroke();
+        cr.set_font_size(11.0);
+        let label = (row + 1).to_string();
+        let tw = cr.text_extents(&label).map(|e| e.width()).unwrap_or(0.0);
+        let _ = cr.move_to(SHEET_HEADER_W - 10.0 - tw, cy + 17.0);
+        cr.set_source_rgb(if active.map(|(ar, ac)| ar == row && normalized.map(|(_, c0, _, c1)| c0 == c1).unwrap_or(false) && active.is_some()).unwrap_or(false) { accent.0 } else { muted.0 }, if active.is_some() { accent.1 } else { muted.1 }, if active.is_some() { accent.2 } else { muted.2 });
+        let _ = cr.show_text(&label);
+    }
+    cr.restore().ok();
+
+    // Corner box.
+    cr.set_source_rgb(header_bg.0, header_bg.1, header_bg.2);
+    cr.rectangle(0.0, 0.0, SHEET_HEADER_W, SHEET_HEADER_H);
+    let _ = cr.fill();
+    cr.set_source_rgb(line.0, line.1, line.2);
+    cr.set_line_width(1.0);
+    cr.move_to(SHEET_HEADER_W, 0.0);
+    cr.line_to(SHEET_HEADER_W, SHEET_HEADER_H);
+    cr.move_to(0.0, SHEET_HEADER_H);
+    cr.line_to(SHEET_HEADER_W, SHEET_HEADER_H);
+    let _ = cr.stroke();
+
+    // Sheet tabs bar.
+    let tabs_y = h - SHEET_TABS_H;
+    cr.set_source_rgb(header_bg.0, header_bg.1, header_bg.2);
+    cr.rectangle(0.0, tabs_y, w, SHEET_TABS_H);
+    let _ = cr.fill();
+    cr.set_source_rgb(line.0, line.1, line.2);
+    cr.move_to(0.0, tabs_y);
+    cr.line_to(w, tabs_y);
+    let _ = cr.stroke();
+    cr.set_font_size(12.0);
+    for (tab_index, left, tab_w) in sheet_tab_rects(&sheets, w, h) {
+        let current = tab_index == index;
+        if current {
+            cr.set_source_rgb(bg.0, bg.1, bg.2);
+            cr.rectangle(left, tabs_y + 4.0, tab_w, SHEET_TABS_H - 4.0);
+            let _ = cr.fill();
+            cr.set_source_rgb(accent.0, accent.1, accent.2);
+            cr.rectangle(left, tabs_y + SHEET_TABS_H - 3.0, tab_w, 3.0);
+            let _ = cr.fill();
+        }
+        let name = &sheets[tab_index].name;
+        cr.set_source_rgb(
+            if current { text.0 } else { muted.0 },
+            if current { text.1 } else { muted.1 },
+            if current { text.2 } else { muted.2 },
+        );
+        let _ = cr.move_to(left + 14.0, tabs_y + 22.0);
+        let _ = cr.show_text(name);
+    }
+    cr.restore().ok();
+}
+
 fn stage_path(cr: &gtk::cairo::Context, w: f64, h: f64, bottom_left: f64, bottom_right: f64) {
     let bl = bottom_left.clamp(0.0, w * 0.5).min(h * 0.5);
     let br = bottom_right.clamp(0.0, w * 0.5).min(h * 0.5);
@@ -4743,6 +5293,10 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
     }
     let dark = preferences::is_dark();
     let kind = data.kind.get();
+    if matches!(kind, DocumentKind::Sheet | DocumentKind::Csv) {
+        draw_sheet_grid(cr, w, h, data);
+        return;
+    }
     let reader_book = kind.is_text_like() || kind == DocumentKind::Epub;
     let left_panel = data.sidebar_visible.get()
         && !reader_book
@@ -4773,21 +5327,24 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
 
     if kind == DocumentKind::Video {
         cr.save().ok();
-        stage_path(cr, w, h - 56.0, 12.0, 12.0);
-        cr.set_source_rgb(11.0 / 255.0, 14.0 / 255.0, 20.0 / 255.0);
-        let _ = cr.fill();
+        stage_path(cr, w, h, 12.0, 12.0);
+        let gradient = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, h);
+        gradient.add_color_stop_rgb(0.0, 13.0 / 255.0, 15.0 / 255.0, 20.0 / 255.0);
+        gradient.add_color_stop_rgb(1.0, 5.0 / 255.0, 7.0 / 255.0, 10.0 / 255.0);
+        let _ = cr.set_source(&gradient);
+        let _ = cr.paint();
         cr.restore().ok();
         let mut frame_rect = None;
         if let Some(frame) = data.video_frame.borrow().clone() {
             let iw = f64::from(frame.width());
             let ih = f64::from(frame.height());
-            let avail_w = (w - 80.0).max(160.0);
-            let avail_h = (h - 56.0 - 48.0).max(120.0);
+            let avail_w = (w - 48.0).max(160.0);
+            let avail_h = (h - 48.0).max(120.0);
             let scale = (avail_w / iw).min(avail_h / ih);
             let dw = iw * scale;
             let dh = ih * scale;
             let x = (w - dw) * 0.5;
-            let y = (h - 56.0 - dh) * 0.5;
+            let y = (h - dh) * 0.5;
             frame_rect = Some((x, y, dw, dh));
             draw_soft_shadow(cr, x, y, dw, dh, 12.0, true);
             cr.save().ok();
@@ -4801,7 +5358,8 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
         }
         if let Some(text) = data.video_subtitle_text.borrow().clone() {
             if let Some((x, y, dw, dh)) = frame_rect {
-                draw_video_subtitle(cr, x, y, dw, dh, &text);
+                let bottom = if data.video_controls_visible.get() { 96.0 } else { 26.0 };
+                draw_video_subtitle(cr, x, y, dw, dh, &text, bottom);
             }
         }
         return;
@@ -5170,6 +5728,41 @@ impl AppState {
 
     fn canvas_handle_press(&self, x: f64, y: f64) {
         let kind = self.data.kind.get();
+        if kind == DocumentKind::Video {
+            let _ = (x, y);
+            if let Some(player) = self.data.video_player.borrow().clone() {
+                player.toggle();
+                self.video_play_btn.set_label(if player.is_playing() { "❚❚" } else { "▶" });
+                self.show_video_controls();
+            }
+            return;
+        }
+        if matches!(kind, DocumentKind::Sheet | DocumentKind::Csv) {
+            let w = f64::from(self.canvas.allocated_width().max(1));
+            let h = f64::from(self.canvas.allocated_height().max(1));
+            let sheets = self.data.sheets.borrow();
+            let count = sheets.len();
+            if count == 0 {
+                return;
+            }
+            if let Some(tab) = sheet_tab_at(&sheets, w, h, x, y) {
+                if tab < count {
+                    self.data.sheet_index.set(tab);
+                    self.data.sheet_selection.set(None);
+                    self.data.sheet_scroll.set((0.0, 0.0));
+                    self.update_nav_controls();
+                    self.canvas.queue_draw();
+                }
+                return;
+            }
+            let index = self.data.sheet_index.get().min(count - 1);
+            if let Some((row, col)) = sheet_cell_at(&sheets[index], w, h, self.data.sheet_scroll.get(), x, y) {
+                self.data.sheet_selection.set(Some((row, col, row, col)));
+                self.data.sheet_dragging.set(true);
+                self.canvas.queue_draw();
+            }
+            return;
+        }
         if kind.is_image() {
             if self.data.pixbuf.borrow().is_none() {
                 return;
@@ -5234,6 +5827,29 @@ impl AppState {
 
     fn canvas_handle_motion(&self, x: f64, y: f64) {
         let kind = self.data.kind.get();
+        if kind == DocumentKind::Video {
+            self.show_video_controls();
+            return;
+        }
+        if matches!(kind, DocumentKind::Sheet | DocumentKind::Csv) {
+            if !self.data.sheet_dragging.get() {
+                return;
+            }
+            let w = f64::from(self.canvas.allocated_width().max(1));
+            let h = f64::from(self.canvas.allocated_height().max(1));
+            let sheets = self.data.sheets.borrow();
+            let index = self.data.sheet_index.get().min(sheets.len().saturating_sub(1));
+            if let (Some(sheet), Some(selection)) = (sheets.get(index), self.data.sheet_selection.get()) {
+                if let Some((row, col)) = sheet_cell_at(sheet, w, h, self.data.sheet_scroll.get(), x, y) {
+                    let next = (selection.0, selection.1, row, col);
+                    if next != selection {
+                        self.data.sheet_selection.set(Some(next));
+                        self.canvas.queue_draw();
+                    }
+                }
+            }
+            return;
+        }
         if kind.is_image() {
             let w = f64::from(self.canvas.allocated_width().max(1));
             let h = f64::from(self.canvas.allocated_height().max(1));
@@ -5326,6 +5942,11 @@ impl AppState {
 
     fn canvas_handle_release(&self, x: f64, y: f64) {
         let kind = self.data.kind.get();
+        if matches!(kind, DocumentKind::Sheet | DocumentKind::Csv) {
+            self.data.sheet_dragging.set(false);
+            let _ = (x, y);
+            return;
+        }
         if kind.is_image() {
             if self.data.crop_mode.get() {
                 let (_, _, rw, rh) = self.data.crop_rect.get();
@@ -6271,6 +6892,130 @@ scrollbar slider {{
     border-radius: 999px;
 }}
 
+.viewer-pill-group {{
+    background: transparent; background-image: none; border: none; border-radius: 0;
+    padding: 0; box-shadow: none; outline: none;
+}}
+.viewer-pill-group .viewer-btn,
+.viewer-round-btn {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: #F2F4F8;
+    padding: 0 9px;
+    min-height: 28px;
+    min-width: 28px;
+    font-weight: 600;
+    box-shadow: none;
+}}
+.viewer-pill-group .viewer-btn:hover,
+.viewer-round-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
+.viewer-pill-group .viewer-btn.active,
+.viewer-round-btn.active {{ background-color: rgba(0, 123, 255, 0.30); color: #DCEBFF; }}
+.viewer-page-entry {{
+    background-color: rgba(255, 255, 255, 0.10);
+    border: none; border-radius: 7px; color: #F2F4F8;
+    min-height: 24px; min-width: 28px; padding: 0 6px;
+}}
+.viewer-page-total {{ font-size: 12px; color: #C9D2DE; padding: 0 4px; }}
+.viewer-icon-btn {{ background-color: transparent; border: 1px solid transparent; border-radius: 8px; padding: 2px; }}
+.viewer-icon-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
+.viewer-tools-btn {{
+    background-color: transparent; border: 1px solid transparent; border-radius: 8px;
+    padding: 0 9px; min-height: 28px; color: #F2F4F8; box-shadow: none;
+}}
+.viewer-tools-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
+.viewer-tools-btn.active {{ background-color: rgba(0, 123, 255, 0.30); color: #DCEBFF; }}
+.viewer-tools-btn label {{ color: inherit; font-weight: 600; }}
+.viewer-window-btn {{
+    background-color: transparent; border: none; border-radius: 6px;
+    min-width: 30px; min-height: 28px; padding: 0 8px;
+    font-size: 15px; font-weight: 500; color: #F2F4F8; box-shadow: none;
+}}
+.viewer-window-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
+.viewer-present-bar {{
+    background-color: rgba(15, 18, 25, 0.74);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+    padding: 4px 8px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+}}
+.viewer-present-bar .viewer-present-corner {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px; color: #FFFFFF; min-width: 32px; min-height: 32px;
+    padding: 0; font-size: 18px;
+}}
+.viewer-present-bar .viewer-present-corner:hover {{ background-color: rgba(255, 255, 255, 0.16); }}
+.viewer-present-bar .viewer-present-label {{
+    color: rgba(255, 255, 255, 0.92); font-size: 12px; font-weight: 500;
+    min-width: 44px; padding: 0 8px;
+}}
+.viewer-present-bar .viewer-present-exit {{
+    background-color: transparent; border: 1px solid transparent;
+    border-radius: 7px; color: rgba(255, 255, 255, 0.92);
+    min-width: 32px; min-height: 32px; padding: 0 9px;
+}}
+.viewer-present-bar .viewer-present-exit:hover {{ background-color: rgba(255, 255, 255, 0.16); }}
+
+
+.viewer-video-dock {{
+    background-color: transparent;
+    background-image: linear-gradient(to top, rgba(0, 0, 0, 0.88) 0%, rgba(0, 0, 0, 0.52) 45%, rgba(0, 0, 0, 0.0) 100%);
+    border: none;
+    border-radius: 0 0 12px 12px;
+    padding: 0;
+}}
+.viewer-video-dock label {{ color: rgba(255, 255, 255, 0.86); font-size: 12px; }}
+.viewer-video-dock .viewer-dock-btn {{
+    background-color: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    box-shadow: none;
+    min-height: 34px;
+    min-width: 34px;
+    padding: 0 8px;
+    color: #F5F7FA;
+    font-size: 12px;
+    font-weight: 600;
+}}
+.viewer-video-dock .viewer-dock-btn:hover {{ background-color: rgba(255, 255, 255, 0.16); }}
+.viewer-video-dock .viewer-dock-btn.active {{ background-color: rgba(59, 155, 255, 0.30); color: #DCEBFF; }}
+.viewer-video-dock .viewer-dock-play {{ font-size: 14px; }}
+.viewer-video-dock .viewer-dock-time {{ color: rgba(255, 255, 255, 0.82); font-size: 12px; padding: 0 4px; }}
+.viewer-video-dock scale {{ padding: 0; }}
+.viewer-video-dock scale trough {{
+    background-color: rgba(255, 255, 255, 0.26);
+    min-height: 4px;
+    border-radius: 999px;
+    border: none;
+}}
+.viewer-video-dock scale highlight {{ background-color: #FFFFFF; min-height: 4px; border-radius: 999px; }}
+.viewer-video-dock scale slider {{
+    background-color: #FFFFFF;
+    border: none;
+    min-height: 12px;
+    min-width: 12px;
+    border-radius: 999px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.40);
+}}
+.viewer-video-dock:hover scale trough {{ min-height: 5px; }}
+.viewer-video-dock:hover scale highlight {{ min-height: 5px; }}
+.viewer-video-center {{
+    min-width: 70px;
+    min-height: 70px;
+    padding: 2px 0 0 4px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.92);
+    background-image: none;
+    border: none;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.35);
+    color: #0B0E14;
+    font-size: 25px;
+    font-weight: 700;
+}}
+.viewer-video-center:hover {{ background-color: #FFFFFF; }}
 "#
             )
         } else {
@@ -6706,6 +7451,130 @@ scrollbar slider {{
     border-radius: 999px;
 }}
 
+.viewer-pill-group {{
+    background: transparent; background-image: none; border: none; border-radius: 0;
+    padding: 0; box-shadow: none; outline: none;
+}}
+.viewer-pill-group .viewer-btn,
+.viewer-round-btn {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: #0F141A;
+    padding: 0 9px;
+    min-height: 28px;
+    min-width: 28px;
+    font-weight: 600;
+    box-shadow: none;
+}}
+.viewer-pill-group .viewer-btn:hover,
+.viewer-round-btn:hover {{ background-color: rgba(0, 0, 0, 0.06); }}
+.viewer-pill-group .viewer-btn.active,
+.viewer-round-btn.active {{ background-color: #DCEBFF; color: #0056B3; }}
+.viewer-page-entry {{
+    background-color: rgba(0, 0, 0, 0.055);
+    border: none; border-radius: 7px; color: #0F141A;
+    min-height: 24px; min-width: 28px; padding: 0 6px;
+}}
+.viewer-page-total {{ font-size: 12px; color: #4B5260; padding: 0 4px; }}
+.viewer-icon-btn {{ background-color: transparent; border: 1px solid transparent; border-radius: 8px; padding: 2px; }}
+.viewer-icon-btn:hover {{ background-color: rgba(0, 0, 0, 0.06); }}
+.viewer-tools-btn {{
+    background-color: transparent; border: 1px solid transparent; border-radius: 8px;
+    padding: 0 9px; min-height: 28px; color: #0F141A; box-shadow: none;
+}}
+.viewer-tools-btn:hover {{ background-color: rgba(0, 0, 0, 0.06); }}
+.viewer-tools-btn.active {{ background-color: #DCEBFF; color: #0056B3; }}
+.viewer-tools-btn label {{ color: inherit; font-weight: 600; }}
+.viewer-window-btn {{
+    background-color: transparent; border: none; border-radius: 6px;
+    min-width: 30px; min-height: 28px; padding: 0 8px;
+    font-size: 15px; font-weight: 500; color: #0F141A; box-shadow: none;
+}}
+.viewer-window-btn:hover {{ background-color: rgba(0, 0, 0, 0.06); }}
+.viewer-present-bar {{
+    background-color: rgba(15, 18, 25, 0.74);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+    padding: 4px 8px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+}}
+.viewer-present-bar .viewer-present-corner {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px; color: #FFFFFF; min-width: 32px; min-height: 32px;
+    padding: 0; font-size: 18px;
+}}
+.viewer-present-bar .viewer-present-corner:hover {{ background-color: rgba(255, 255, 255, 0.16); }}
+.viewer-present-bar .viewer-present-label {{
+    color: rgba(255, 255, 255, 0.92); font-size: 12px; font-weight: 500;
+    min-width: 44px; padding: 0 8px;
+}}
+.viewer-present-bar .viewer-present-exit {{
+    background-color: transparent; border: 1px solid transparent;
+    border-radius: 7px; color: rgba(255, 255, 255, 0.92);
+    min-width: 32px; min-height: 32px; padding: 0 9px;
+}}
+.viewer-present-bar .viewer-present-exit:hover {{ background-color: rgba(255, 255, 255, 0.16); }}
+
+
+.viewer-video-dock {{
+    background-color: transparent;
+    background-image: linear-gradient(to top, rgba(0, 0, 0, 0.88) 0%, rgba(0, 0, 0, 0.52) 45%, rgba(0, 0, 0, 0.0) 100%);
+    border: none;
+    border-radius: 0 0 12px 12px;
+    padding: 0;
+}}
+.viewer-video-dock label {{ color: rgba(255, 255, 255, 0.86); font-size: 12px; }}
+.viewer-video-dock .viewer-dock-btn {{
+    background-color: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    box-shadow: none;
+    min-height: 34px;
+    min-width: 34px;
+    padding: 0 8px;
+    color: #F5F7FA;
+    font-size: 12px;
+    font-weight: 600;
+}}
+.viewer-video-dock .viewer-dock-btn:hover {{ background-color: rgba(255, 255, 255, 0.16); }}
+.viewer-video-dock .viewer-dock-btn.active {{ background-color: rgba(59, 155, 255, 0.30); color: #DCEBFF; }}
+.viewer-video-dock .viewer-dock-play {{ font-size: 14px; }}
+.viewer-video-dock .viewer-dock-time {{ color: rgba(255, 255, 255, 0.82); font-size: 12px; padding: 0 4px; }}
+.viewer-video-dock scale {{ padding: 0; }}
+.viewer-video-dock scale trough {{
+    background-color: rgba(255, 255, 255, 0.26);
+    min-height: 4px;
+    border-radius: 999px;
+    border: none;
+}}
+.viewer-video-dock scale highlight {{ background-color: #FFFFFF; min-height: 4px; border-radius: 999px; }}
+.viewer-video-dock scale slider {{
+    background-color: #FFFFFF;
+    border: none;
+    min-height: 12px;
+    min-width: 12px;
+    border-radius: 999px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.40);
+}}
+.viewer-video-dock:hover scale trough {{ min-height: 5px; }}
+.viewer-video-dock:hover scale highlight {{ min-height: 5px; }}
+.viewer-video-center {{
+    min-width: 70px;
+    min-height: 70px;
+    padding: 2px 0 0 4px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.92);
+    background-image: none;
+    border: none;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.35);
+    color: #0B0E14;
+    font-size: 25px;
+    font-weight: 700;
+}}
+.viewer-video-center:hover {{ background-color: #FFFFFF; }}
 "#
             )
         }
@@ -6737,7 +7606,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let top_eb = gtk::EventBox::new();
     top_eb.set_visible_window(false);
     top_eb.set_size_request(-1, 48);
-    let topbar = Overlay::new();
+    let topbar = Box::new(Orientation::Horizontal, 6);
     style(&topbar, "viewer-topbar");
     top_eb.add(&topbar);
 
@@ -6745,7 +7614,6 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     left_box.set_halign(Align::Start);
     left_box.set_margin_start(12);
     left_box.set_valign(Align::Center);
-    let app_icon = viewer_logo();
     let title_col = Box::new(Orientation::Vertical, 0);
     let filename_lbl = Label::new(Some("Viewer"));
     filename_lbl.set_xalign(0.0);
@@ -6765,11 +7633,8 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     title_drag.set_visible_window(false);
     title_drag.add(&title_col);
     GlassWindow::attach_drag_handle(&win, &title_drag);
-    left_box.pack_start(&app_icon, false, false, 0);
-    left_box.pack_start(&open_btn, false, false, 0);
-    left_box.pack_start(&sidebar_btn, false, false, 0);
     left_box.pack_start(&title_drag, false, false, 0);
-    topbar.add_overlay(&left_box);
+    topbar.pack_start(&left_box, false, false, 0);
 
     let nav_pill = Box::new(Orientation::Horizontal, 4);
     style(&nav_pill, "viewer-pill-group");
@@ -6783,11 +7648,11 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     page_entry.set_alignment(0.5);
     page_entry.style_context().add_class("viewer-page-entry");
     page_entry.set_tooltip_text(Some("Jump to page"));
-    let page_total = Label::new(Some("of 0"));
-    page_total.set_width_chars(10);
-    page_total.set_max_width_chars(12);
+    let page_total = Label::new(Some("/ 0"));
+    page_total.set_width_chars(8);
+    page_total.set_max_width_chars(10);
     page_total.set_xalign(0.5);
-    page_total.style_context().add_class("viewer-pill-label");
+    page_total.style_context().add_class("viewer-page-total");
     let next_btn = round_tool_button("›", "Next image, page or chapter (Right)");
     let two_page_btn = round_tool_button("2P", "Toggle two-page book view");
     for w in [&prev_btn, &rot_l_btn, &rot_r_btn] {
@@ -6810,9 +7675,11 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let center_box = Box::new(Orientation::Horizontal, 12);
     center_box.set_halign(Align::Center);
     center_box.set_valign(Align::Center);
+    center_box.set_hexpand(true);
+    center_box.set_size_request(560, -1);
     center_box.pack_start(&nav_pill, false, false, 0);
     center_box.pack_start(&zoom_pill, false, false, 0);
-    topbar.add_overlay(&center_box);
+    topbar.pack_start(&center_box, true, true, 0);
 
     let right_box = Box::new(Orientation::Horizontal, 2);
     right_box.set_halign(Align::End);
@@ -6830,12 +7697,25 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     present_btn.style_context().add_class("viewer-present-btn");
     let info_btn = icon_button("dialog-information", "Toggle document information (I)");
     let overflow_btn = round_tool_button("⋯", "More actions");
-    let controls = WindowControlsPill::new(&win);
+    right_box.pack_start(&sidebar_btn, false, false, 0);
     for b in [&find_btn, &tools_btn, &reading_btn, &edit_btn, &save_btn, &present_btn, &slideshow_btn, &overflow_btn] {
         right_box.pack_start(b, false, false, 0);
     }
-    right_box.pack_start(controls.widget(), false, false, 4);
-    topbar.add_overlay(&right_box);
+    let win_min = win.clone();
+    let min_btn = flat_window_button("−", "Minimize");
+    min_btn.connect_clicked(move |_| win_min.iconify());
+    let win_max = win.clone();
+    let max_btn = flat_window_button("□", "Maximize or restore");
+    max_btn.connect_clicked(move |_| {
+        if win_max.is_maximized() { win_max.unmaximize(); } else { win_max.maximize(); }
+    });
+    let win_close = win.clone();
+    let close_btn = flat_window_button("×", "Close");
+    close_btn.connect_clicked(move |_| win_close.close());
+    right_box.pack_start(&min_btn, false, false, 0);
+    right_box.pack_start(&max_btn, false, false, 0);
+    right_box.pack_start(&close_btn, false, false, 0);
+    topbar.pack_end(&right_box, false, false, 0);
     root.pack_start(&top_eb, false, false, 0);
 
     // ---- conditional 36 px tab strip ----
@@ -7059,12 +7939,26 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     overlay.add_overlay(&stage_prev_btn);
     overlay.add_overlay(&stage_next_btn);
 
-    // ---- video transport dock: flat solid bar below the 16:9 stage ----
-    let video_dock = Box::new(Orientation::Horizontal, 10);
+    // ---- video controls: overlay with gradient scrim, slim seek bar and ghost icons ----
+    let video_dock = Box::new(Orientation::Vertical, 0);
     video_dock.set_halign(Align::Fill);
     video_dock.set_valign(Align::End);
-    video_dock.set_size_request(-1, 56);
+    video_dock.set_size_request(-1, 86);
     video_dock.style_context().add_class("viewer-video-dock");
+    let video_seek = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 0.1);
+    video_seek.set_hexpand(true);
+    video_seek.set_draw_value(false);
+    video_seek.style_context().add_class("viewer-video-seek");
+    let video_seek_wrap = Box::new(Orientation::Horizontal, 0);
+    video_seek_wrap.set_margin_start(14);
+    video_seek_wrap.set_margin_end(14);
+    video_seek_wrap.set_margin_top(4);
+    video_seek_wrap.pack_start(&video_seek, true, true, 0);
+    let video_row = Box::new(Orientation::Horizontal, 6);
+    video_row.set_margin_start(14);
+    video_row.set_margin_end(14);
+    video_row.set_margin_bottom(10);
+    video_row.style_context().add_class("viewer-video-row");
     let video_play_btn = Button::with_label("▶");
     video_play_btn.style_context().add_class("viewer-dock-btn");
     video_play_btn.style_context().add_class("viewer-dock-play");
@@ -7077,14 +7971,17 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     video_fwd.set_tooltip_text(Some("Forward 10 seconds"));
     let video_time_lbl = Label::new(Some("0:00 / 0:00"));
     video_time_lbl.style_context().add_class("viewer-dock-time");
-    let video_seek = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 0.1);
-    video_seek.style_context().add_class("viewer-video-seek");
-    let video_mute_btn = Button::with_label("Vol");
+    let video_mute_btn = Button::new();
+    video_mute_btn.set_image(Some(&gtk::Image::from_icon_name(
+        Some("audio-volume-high-symbolic"),
+        gtk::IconSize::Menu,
+    )));
+    video_mute_btn.set_focus_on_click(false);
     video_mute_btn.style_context().add_class("viewer-dock-btn");
-    video_mute_btn.set_tooltip_text(Some("Mute or unmute audio"));
+    video_mute_btn.set_tooltip_text(Some("Mute audio"));
     let video_loop_btn = Button::with_label("Loop");
     video_loop_btn.style_context().add_class("viewer-dock-btn");
-    video_loop_btn.set_tooltip_text(Some("Loop video"));
+    hide_initially(&video_loop_btn);
     let video_speed_btn = Button::with_label("1.0×");
     video_speed_btn.style_context().add_class("viewer-dock-btn");
     hide_initially(&video_speed_btn);
@@ -7100,26 +7997,38 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let video_full = Button::with_label("⛶");
     video_full.style_context().add_class("viewer-dock-btn");
     video_full.set_tooltip_text(Some("Fullscreen (F11)"));
-    video_dock.pack_start(&video_play_btn, false, false, 0);
-    video_dock.pack_start(&video_back, false, false, 0);
-    video_dock.pack_start(&video_fwd, false, false, 0);
-    video_dock.pack_start(&video_time_lbl, false, false, 4);
-    video_dock.pack_start(&video_seek, true, true, 6);
-    video_dock.pack_start(&video_mute_btn, false, false, 0);
-    video_dock.pack_start(&video_sub_btn, false, false, 0);
-    video_dock.pack_start(&video_settings_btn, false, false, 0);
-    video_dock.pack_start(&video_full, false, false, 0);
+    video_row.pack_start(&video_play_btn, false, false, 0);
+    video_row.pack_start(&video_back, false, false, 0);
+    video_row.pack_start(&video_fwd, false, false, 0);
+    video_row.pack_start(&video_time_lbl, false, false, 4);
+    let spacer = Box::new(Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    video_row.pack_start(&spacer, true, true, 0);
+    video_row.pack_start(&video_mute_btn, false, false, 0);
+    video_row.pack_start(&video_sub_btn, false, false, 0);
+    video_row.pack_start(&video_settings_btn, false, false, 0);
+    video_row.pack_start(&video_full, false, false, 0);
+    video_dock.pack_start(&video_seek_wrap, false, false, 0);
+    video_dock.pack_start(&video_row, false, false, 0);
     video_dock.set_no_show_all(true);
     video_dock.show_all();
     video_dock.set_visible(false);
     overlay.add_overlay(&video_dock);
+
+    let video_center_btn = Button::with_label("▶");
+    video_center_btn.set_halign(Align::Center);
+    video_center_btn.set_valign(Align::Center);
+    video_center_btn.style_context().add_class("viewer-video-center");
+    video_center_btn.set_tooltip_text(Some("Play video (Space)"));
+    hide_initially(&video_center_btn);
+    overlay.add_overlay(&video_center_btn);
 
     // ---- Player settings floating card (video only, above the dock) ----
     let video_settings_card = Box::new(Orientation::Vertical, 0);
     video_settings_card.set_halign(Align::End);
     video_settings_card.set_valign(Align::End);
     video_settings_card.set_margin_end(24);
-    video_settings_card.set_margin_bottom(72);
+    video_settings_card.set_margin_bottom(96);
     video_settings_card.set_size_request(316, -1);
     video_settings_card.style_context().add_class("viewer-player-settings");
     let settings_header = Box::new(Orientation::Horizontal, 8);
@@ -7139,35 +8048,27 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     hide_initially(&video_settings_card);
     overlay.add_overlay(&video_settings_card);
 
-    // ---- presentation controls: hideable pill and PowerPoint-style corner arrows ----
-    let present_bar = Box::new(Orientation::Horizontal, 8);
-    present_bar.set_halign(Align::Center);
+    // ---- presentation controls: minimal bottom-left PowerPoint-style cluster ----
+    let present_bar = Box::new(Orientation::Horizontal, 4);
+    present_bar.set_halign(Align::Start);
     present_bar.set_valign(Align::End);
-    present_bar.set_margin_bottom(22);
+    present_bar.set_margin_start(20);
+    present_bar.set_margin_bottom(18);
     present_bar.style_context().add_class("viewer-present-bar");
-    let present_label = Label::new(Some("1 / 1"));
-    present_label.style_context().add_class("viewer-present-label");
-    let present_exit = round_tool_button("Exit", "Exit presentation (Esc)");
-    present_bar.pack_start(&present_label, false, false, 2);
-    present_bar.pack_start(&present_exit, false, false, 6);
-    hide_initially(&present_bar);
-    overlay.add_overlay(&present_bar);
     let present_prev_btn = round_tool_button("‹", "Previous slide (Left)");
     present_prev_btn.style_context().add_class("viewer-present-corner");
-    present_prev_btn.set_halign(Align::Start);
-    present_prev_btn.set_valign(Align::End);
-    present_prev_btn.set_margin_start(22);
-    present_prev_btn.set_margin_bottom(18);
-    hide_initially(&present_prev_btn);
-    overlay.add_overlay(&present_prev_btn);
     let present_next_btn = round_tool_button("›", "Next slide (Right or Space)");
     present_next_btn.style_context().add_class("viewer-present-corner");
-    present_next_btn.set_halign(Align::End);
-    present_next_btn.set_valign(Align::End);
-    present_next_btn.set_margin_end(22);
-    present_next_btn.set_margin_bottom(18);
-    hide_initially(&present_next_btn);
-    overlay.add_overlay(&present_next_btn);
+    let present_label = Label::new(Some("1 / 1"));
+    present_label.style_context().add_class("viewer-present-label");
+    let present_exit = tool_button("✕", "Exit presentation (Esc)");
+    present_exit.style_context().add_class("viewer-present-exit");
+    present_bar.pack_start(&present_prev_btn, false, false, 0);
+    present_bar.pack_start(&present_next_btn, false, false, 0);
+    present_bar.pack_start(&present_label, false, false, 4);
+    present_bar.pack_start(&present_exit, false, false, 0);
+    hide_initially(&present_bar);
+    overlay.add_overlay(&present_bar);
 
     // hidden legacy HUD container (controls now live in the top bar)
     let hud_empty = Box::new(Orientation::Horizontal, 0);
@@ -7278,6 +8179,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         stage_prev_btn,
         stage_next_btn,
         video_dock,
+        video_center_btn: video_center_btn.clone(),
         video_settings_card: video_settings_card.clone(),
         video_settings_body: video_settings_body.clone(),
         video_play_btn: video_play_btn.clone(),
@@ -7352,6 +8254,13 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
                     bottom_left: 12.0,
                     bottom_right: if st.data.tools_visible.get() { 0.0 } else { 12.0 },
                 };
+                let selection = match (
+                    st.data.reader_sel_start.get(),
+                    st.data.reader_sel_end.get(),
+                ) {
+                    (Some(start), Some(end)) => Some((start, end)),
+                    _ => None,
+                };
                 if st.data.reader_flip_active.get() {
                     crate::reader::draw_book_transition(
                         cr,
@@ -7363,6 +8272,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
                         st.data.reader_flip_to.get(),
                         st.data.reader_flip_progress.get(),
                         &style,
+                        selection,
                     );
                 } else {
                     crate::reader::draw_book(
@@ -7373,6 +8283,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
                         &st.data.reader_title.borrow(),
                         st.data.reader_page.get(),
                         &style,
+                        selection,
                     );
                 }
                 glib::Propagation::Stop
@@ -7385,6 +8296,101 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
             if w > 2.0 && h > 2.0 {
                 st.reflow_reader(w, h);
             }
+        });
+        reader_area.add_events(
+            gdk::EventMask::BUTTON_PRESS_MASK
+                | gdk::EventMask::BUTTON_RELEASE_MASK
+                | gdk::EventMask::POINTER_MOTION_MASK
+                | gdk::EventMask::BUTTON1_MOTION_MASK,
+        );
+        let st = state.clone();
+        reader_area.connect_button_press_event(move |area, event| {
+            if event.button() != 1 || !st.reader_book_active() {
+                return glib::Propagation::Proceed;
+            }
+            let w = f64::from(area.allocated_width().max(1));
+            let h = f64::from(area.allocated_height().max(1));
+            let (x, y) = event.position();
+            let style = crate::reader::BookStyle {
+                font_size: st.reading_font_size(),
+                margin_ratio: crate::reader::margin_ratio(&st.data.reading_margins.borrow()),
+                paper: st.data.reading_paper.borrow().clone(),
+                dark_theme: preferences::is_dark(),
+                bottom_left: 12.0,
+                bottom_right: if st.data.tools_visible.get() { 0.0 } else { 12.0 },
+            };
+            let pages = st.data.reader_pages.borrow();
+            if let Some(pos) = crate::reader::hit_test(
+                w,
+                h,
+                &style,
+                &pages,
+                st.data.reader_page.get(),
+                x,
+                y,
+            ) {
+                st.data.reader_sel_start.set(Some(pos));
+                st.data.reader_sel_end.set(Some(pos));
+                st.data.reader_selection_text.borrow_mut().clear();
+                st.data.reader_selecting.set(true);
+                area.queue_draw();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        let st = state.clone();
+        reader_area.connect_motion_notify_event(move |area, event| {
+            if !st.data.reader_selecting.get() || !st.reader_book_active() {
+                return glib::Propagation::Proceed;
+            }
+            let w = f64::from(area.allocated_width().max(1));
+            let h = f64::from(area.allocated_height().max(1));
+            let (x, y) = event.position();
+            let style = crate::reader::BookStyle {
+                font_size: st.reading_font_size(),
+                margin_ratio: crate::reader::margin_ratio(&st.data.reading_margins.borrow()),
+                paper: st.data.reading_paper.borrow().clone(),
+                dark_theme: preferences::is_dark(),
+                bottom_left: 12.0,
+                bottom_right: if st.data.tools_visible.get() { 0.0 } else { 12.0 },
+            };
+            let pages = st.data.reader_pages.borrow();
+            if let Some(pos) = crate::reader::hit_test(
+                w,
+                h,
+                &style,
+                &pages,
+                st.data.reader_page.get(),
+                x,
+                y,
+            ) {
+                if st.data.reader_sel_end.get() != Some(pos) {
+                    st.data.reader_sel_end.set(Some(pos));
+                    if let Some(start) = st.data.reader_sel_start.get() {
+                        *st.data.reader_selection_text.borrow_mut() =
+                            crate::reader::selection_text(&pages, start, pos);
+                    }
+                    area.queue_draw();
+                }
+            }
+            glib::Propagation::Stop
+        });
+        let st = state.clone();
+        reader_area.connect_button_release_event(move |area, _| {
+            if st.data.reader_selecting.get() && st.reader_book_active() {
+                st.data.reader_selecting.set(false);
+                let pages = st.data.reader_pages.borrow();
+                if let (Some(start), Some(end)) = (
+                    st.data.reader_sel_start.get(),
+                    st.data.reader_sel_end.get(),
+                ) {
+                    *st.data.reader_selection_text.borrow_mut() =
+                        crate::reader::selection_text(&pages, start, end);
+                }
+                area.queue_draw();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
         });
     }
 
@@ -7402,6 +8408,23 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
             || event.state().contains(gdk::ModifierType::CONTROL_MASK)
         {
             return st.handle_modifier_scroll(event);
+        }
+        if matches!(st.data.kind.get(), DocumentKind::Sheet | DocumentKind::Csv) {
+            let delta = match event.direction() {
+                gdk::ScrollDirection::Up => -1.0,
+                gdk::ScrollDirection::Down => 1.0,
+                gdk::ScrollDirection::Smooth => event.delta().1,
+                _ => 0.0,
+            };
+            let mut scroll = st.data.sheet_scroll.get();
+            if event.state().contains(gdk::ModifierType::SHIFT_MASK) {
+                scroll.0 = (scroll.0 + delta * 48.0).max(0.0);
+            } else {
+                scroll.1 = (scroll.1 + delta * 30.0).max(0.0);
+            }
+            st.data.sheet_scroll.set(scroll);
+            st.canvas.queue_draw();
+            return glib::Propagation::Stop;
         }
         let factor: f64 = match event.direction() {
             gdk::ScrollDirection::Up => 1.15,
@@ -7568,7 +8591,22 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
             if let Some(player) = st.data.video_player.borrow().clone() {
                 player.toggle();
                 st.video_play_btn.set_label(if player.is_playing() { "❚❚" } else { "▶" });
+                st.show_video_controls();
             }
+        });
+        let st = state.clone();
+        video_center_btn.connect_clicked(move |_| {
+            if let Some(player) = st.data.video_player.borrow().clone() {
+                player.toggle();
+                st.video_play_btn.set_label(if player.is_playing() { "❚❚" } else { "▶" });
+                st.show_video_controls();
+            }
+        });
+        let st = state.clone();
+        state.video_dock.add_events(gdk::EventMask::POINTER_MOTION_MASK);
+        state.video_dock.connect_motion_notify_event(move |_, _| {
+            st.show_video_controls();
+            glib::Propagation::Proceed
         });
         let st = state.clone();
         video_back.connect_clicked(move |_| {
@@ -7588,7 +8626,10 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
             if let Some(player) = st.data.video_player.borrow().clone() {
                 let muted = !player.muted.get();
                 player.muted.set(muted);
-                st.video_mute_btn.set_label(if muted { "Mute" } else { "Vol" });
+                st.video_mute_btn.set_image(Some(&gtk::Image::from_icon_name(
+                    Some(if muted { "audio-volume-muted-symbolic" } else { "audio-volume-high-symbolic" }),
+                    gtk::IconSize::Menu,
+                )));
                 st.video_mute_btn.set_tooltip_text(Some(if muted { "Unmute audio" } else { "Mute audio" }));
             }
         });
@@ -7824,9 +8865,25 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
             return glib::Propagation::Stop;
         }
         if ctrl && matches!(key, gdk::keys::constants::c | gdk::keys::constants::C) {
-            if st.data.kind.get().is_paged() { st.copy_selection(); }
-            else if st.data.kind.get().is_image() { st.copy_image(); }
+            if st.data.kind.get().is_paged()
+                || matches!(st.data.kind.get(), DocumentKind::Sheet | DocumentKind::Csv)
+                || st.is_reader_kind()
+            {
+                st.copy_selection();
+            } else if st.data.kind.get().is_image() {
+                st.copy_image();
+            }
             return glib::Propagation::Stop;
+        }
+        if ctrl && matches!(key, gdk::keys::constants::a | gdk::keys::constants::A) {
+            if matches!(st.data.kind.get(), DocumentKind::Sheet | DocumentKind::Csv) {
+                let sheets = st.data.sheets.borrow();
+                if let Some(sheet) = sheets.get(st.data.sheet_index.get()) {
+                    st.data.sheet_selection.set(Some((0, 0, sheet.max_row, sheet.max_col)));
+                    st.canvas.queue_draw();
+                }
+                return glib::Propagation::Stop;
+            }
         }
         if ctrl && matches!(key, gdk::keys::constants::z | gdk::keys::constants::Z) {
             if shift { st.pdf_redo(); } else { st.pdf_undo(); }
@@ -8004,7 +9061,12 @@ impl AppState {
         if let Some(player) = self.data.video_player.borrow_mut().take() {
             player.pause();
         }
+        if let Some(id) = self.data.video_controls_timer.borrow_mut().take() {
+            id.remove();
+        }
         *self.data.video_frame.borrow_mut() = None;
+        self.data.video_controls_visible.set(true);
+        self.video_center_btn.set_visible(false);
         self.data.video_audio_tracks.borrow_mut().clear();
         self.data.video_subtitle_tracks.borrow_mut().clear();
         self.data.video_subtitle_index.set(-1);
@@ -8046,7 +9108,9 @@ impl AppState {
                 self.video_seek.set_value(0.0);
                 player.play();
                 self.canvas.set_visible(true);
+                self.data.video_controls_visible.set(true);
                 reveal(&self.video_dock);
+                self.show_video_controls();
                 self.sidebar_root.set_visible(false);
                 self.tools_root.set_visible(false);
                 let st = self.clone();
@@ -8077,6 +9141,10 @@ impl AppState {
                     ));
                     let playing = player.is_playing();
                     st.video_play_btn.set_label(if playing { "❚❚" } else { "▶" });
+                    st.video_center_btn.set_visible(!playing && !st.data.slideshow_active.get());
+                    if !playing && !st.data.video_controls_visible.get() {
+                        st.show_video_controls();
+                    }
                     if !playing && player.duration() > 0.0 && time >= player.duration() - 0.15 && player.loop_enabled().get() {
                         player.restart_at(0.0);
                         player.play();

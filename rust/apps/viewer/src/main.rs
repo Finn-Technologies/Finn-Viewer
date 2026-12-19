@@ -12,6 +12,7 @@ mod odp;
 mod menu_export;
 mod pdf_export;
 mod reader;
+mod sheet;
 mod video;
 mod view_math;
 

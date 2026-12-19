@@ -77,7 +77,7 @@ impl DocumentKind {
     }
 
     pub fn is_paged(self) -> bool {
-        matches!(self, Self::Pdf | Self::Word | Self::Sheet | Self::Slides)
+        matches!(self, Self::Pdf | Self::Word | Self::Slides)
     }
 
     pub fn is_pdf(self) -> bool {
