@@ -11,6 +11,8 @@ pub struct BookStyle {
     pub margin_ratio: f64,
     pub paper: String,
     pub dark_theme: bool,
+    pub bottom_left: f64,
+    pub bottom_right: f64,
 }
 
 pub fn margin_ratio(margins: &str) -> f64 {
@@ -297,7 +299,26 @@ pub fn draw_book(
     page_index: usize,
     style: &BookStyle,
 ) {
-    // Stage backdrop
+    // Stage backdrop, with the window's bottom corner radius so the window
+    // keeps identical rounded corners whether side panels are open or not.
+    cr.save().ok();
+    let bl = style.bottom_left.clamp(0.0, w * 0.5).min(h * 0.5);
+    let br = style.bottom_right.clamp(0.0, w * 0.5).min(h * 0.5);
+    cr.new_sub_path();
+    cr.move_to(0.0, 0.0);
+    cr.line_to(w, 0.0);
+    if br > 0.0 {
+        cr.arc(w - br, h - br, br, 0.0, std::f64::consts::FRAC_PI_2);
+    } else {
+        cr.line_to(w, h);
+    }
+    if bl > 0.0 {
+        cr.arc(bl, h - bl, bl, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    } else {
+        cr.line_to(0.0, h);
+    }
+    cr.close_path();
+    cr.clip();
     if style.dark_theme {
         let gradient = cairo::LinearGradient::new(0.0, 0.0, 0.0, h);
         gradient.add_color_stop_rgb(0.0, 17.0 / 255.0, 19.0 / 255.0, 25.0 / 255.0);
@@ -310,6 +331,7 @@ pub fn draw_book(
         let _ = cr.set_source(&gradient);
     }
     let _ = cr.paint();
+    cr.restore().ok();
 
     let (px, py, pw, ph) = book_geometry(w, h);
     let book_w = pw * 2.0;

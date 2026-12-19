@@ -18,7 +18,7 @@ use crate::view_math::{
     clamp_pan, clamp_zoom, collect_neighbors, fit_scale, format_bytes, step_index,
 };
 use finn_ui::{
-    glass::{rounded_rect_path, GlassSidebar, GlassWindow, WindowControlsPill},
+    glass::{rounded_rect_path, GlassWindow, WindowControlsPill},
     gtk::{
         prelude::{CellLayoutExt, GtkListStoreExtManual},
         self, gdk, glib, prelude::*, Align, Box, Button, CellRendererText,
@@ -405,6 +405,8 @@ struct AppState {
     stage_prev_btn: Button,
     stage_next_btn: Button,
     video_dock: Box,
+    video_settings_card: Box,
+    video_settings_body: Box,
     video_play_btn: Button,
     video_time_lbl: Label,
     video_seek: gtk::Scale,
@@ -1102,6 +1104,7 @@ impl AppState {
         self.stop_video();
         self.stop_gif_animation();
         self.video_dock.set_visible(false);
+        self.video_settings_card.set_visible(false);
         self.hud.set_visible(true);
         self.gallery_strip.set_visible(false);
         *self.data.pixbuf.borrow_mut() = None;
@@ -2110,6 +2113,7 @@ impl AppState {
             self.stage_prev_btn.set_visible(false);
             self.stage_next_btn.set_visible(false);
             self.video_dock.set_visible(false);
+            self.video_settings_card.set_visible(false);
             self.reader_area.set_visible(false);
             self.text_scroll.set_visible(false);
             self.csv_scroll.set_visible(false);
@@ -2133,6 +2137,8 @@ impl AppState {
         if kind == DocumentKind::Video {
             self.video_dock.show_all();
         }
+        self.video_settings_card
+            .set_visible(kind == DocumentKind::Video && self.data.tools_visible.get());
         self.gallery_strip.set_visible(false);
         if has_image && self.data.gallery.borrow().len() > 1 && !self.data.slideshow_active.get() {
             reveal(&self.gallery_strip);
@@ -2570,7 +2576,23 @@ impl AppState {
         }
     }
 
+    fn toggle_video_settings(&self) {
+        let visible = !self.data.tools_visible.get();
+        self.data.tools_visible.set(visible);
+        if visible {
+            self.refresh_tools_panel();
+            reveal(&self.video_settings_card);
+        } else {
+            self.video_settings_card.set_visible(false);
+        }
+        self.update_nav_controls();
+    }
+
     fn toggle_tools(&self) {
+        if self.data.kind.get() == DocumentKind::Video {
+            self.toggle_video_settings();
+            return;
+        }
         let visible = !self.data.tools_visible.get();
         self.data.tools_visible.set(visible);
         self.tools_root.set_visible(visible);
@@ -2723,6 +2745,44 @@ fn round_tool_button(label: &str, tip: &str) -> Button {
     button
 }
 
+fn player_section(text: &str) -> Label {
+    let label = Label::new(Some(text));
+    label.set_xalign(0.0);
+    label.style_context().add_class("viewer-player-section");
+    label
+}
+
+fn player_row(label_text: &str, control: &impl IsA<gtk::Widget>) -> Box {
+    let row = Box::new(Orientation::Horizontal, 10);
+    row.style_context().add_class("viewer-player-row");
+    let label = Label::new(Some(label_text));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.style_context().add_class("viewer-player-label");
+    row.pack_start(&label, true, true, 0);
+    row.pack_start(control, false, false, 0);
+    row
+}
+
+fn player_select_button(label: &str) -> Button {
+    let button = Button::new();
+    button.set_relief(gtk::ReliefStyle::None);
+    button.set_focus_on_click(false);
+    button.style_context().add_class("viewer-select-btn");
+    let row = Box::new(Orientation::Horizontal, 6);
+    let text = Label::new(Some(label));
+    text.set_xalign(0.0);
+    text.set_hexpand(true);
+    text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    text.set_max_width_chars(20);
+    let chevron = Label::new(Some("⌄"));
+    chevron.style_context().add_class("viewer-select-chevron");
+    row.pack_start(&text, true, true, 0);
+    row.pack_start(&chevron, false, false, 0);
+    button.add(&row);
+    button
+}
+
 fn viewer_logo() -> DrawingArea {
     let area = DrawingArea::new();
     area.set_size_request(24, 24);
@@ -2841,7 +2901,17 @@ impl AppState {
         } else if kind.is_text_like() || kind == DocumentKind::Epub {
             self.build_reading_tools();
         } else if kind == DocumentKind::Video {
+            for child in self.video_settings_body.children() {
+                self.video_settings_body.remove(&child);
+            }
             self.build_video_tools();
+            if self.data.tools_visible.get() {
+                self.video_settings_body.show_all();
+                reveal(&self.video_settings_card);
+            } else {
+                self.video_settings_card.set_visible(false);
+            }
+            return;
         } else if kind.is_paged() {
             let label = Label::new(Some(if self.data.read_only.get() {
                 "This document is read-only. The document engine displays it with our Rust Office/CraftLibs crates; editing tools are available for PDF only."
@@ -3154,28 +3224,30 @@ impl AppState {
     }
 
     fn build_video_tools(&self) {
-        self.tools_box
-            .pack_start(&section_label("Player settings"), false, false, 4);
+        let body = &self.video_settings_body;
+        body.pack_start(&player_section("VOLUME"), false, false, 2);
         let Some(player) = self.data.video_player.borrow().clone() else {
             let label = Label::new(Some("Open a video to adjust playback settings."));
             label.set_xalign(0.0);
             label.set_line_wrap(true);
-            self.tools_box.pack_start(&label, false, false, 6);
+            label.style_context().add_class("viewer-player-label");
+            body.pack_start(&label, false, false, 6);
             return;
         };
 
-        self.tools_box
-            .pack_start(&section_label("VOLUME"), false, false, 2);
-        let volume_row = Box::new(Orientation::Horizontal, 6);
-        let volume_label = Label::new(Some(&format!("{}%", (player.volume.get() * 100.0).round() as i32)));
-        volume_label.set_xalign(1.0);
+        // Volume row: speaker glyph, slider and percentage.
         let volume_slider = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
         volume_slider.set_value((player.volume.get() * 100.0).clamp(0.0, 100.0));
         volume_slider.set_draw_value(false);
         volume_slider.set_hexpand(true);
         volume_slider.style_context().add_class("viewer-slider");
+        volume_slider.style_context().add_class("viewer-player-slider");
+        let volume_value = Label::new(Some(&format!("{}%", (player.volume.get() * 100.0).round() as i32)));
+        volume_value.set_xalign(1.0);
+        volume_value.set_size_request(40, -1);
+        volume_value.style_context().add_class("viewer-player-value");
         let st = self.clone();
-        let value_label = volume_label.clone();
+        let value_label = volume_value.clone();
         volume_slider.connect_value_changed(move |scale| {
             let value = scale.value().round().clamp(0.0, 100.0);
             value_label.set_text(&format!("{value:.0}%"));
@@ -3184,19 +3256,28 @@ impl AppState {
                 if value > 0.0 && player.muted.get() {
                     player.muted.set(false);
                     st.video_mute_btn.set_label("Vol");
+                    st.video_mute_btn.style_context().remove_class("active");
                 }
             }
         });
+        let volume_row = Box::new(Orientation::Horizontal, 8);
+        volume_row.style_context().add_class("viewer-player-row");
+        let speaker = Label::new(Some("♪"));
+        speaker.style_context().add_class("viewer-player-icon");
+        volume_row.pack_start(&speaker, false, false, 0);
         volume_row.pack_start(&volume_slider, true, true, 0);
-        volume_row.pack_start(&volume_label, false, false, 0);
-        self.tools_box.pack_start(&volume_row, false, false, 3);
+        volume_row.pack_start(&volume_value, false, false, 0);
+        body.pack_start(&volume_row, false, false, 2);
+        let output_value = Label::new(Some("Built-in audio"));
+        output_value.style_context().add_class("viewer-player-value");
+        body.pack_start(&player_row("Output", &output_value), false, false, 0);
 
-        self.tools_box
-            .pack_start(&section_label("PLAYBACK"), false, false, 2);
+        body.pack_start(&player_section("PLAYBACK"), false, false, 4);
         let speed_row = Box::new(Orientation::Horizontal, 4);
+        speed_row.style_context().add_class("viewer-segment-group");
         for (value, label) in [(0.5, "0.5×"), (1.0, "1×"), (1.5, "1.5×"), (2.0, "2×")] {
-            let button = tool_button(label, "Playback speed");
-            button.set_hexpand(true);
+            let button = tool_button(label, &format!("Playback speed {value}x"));
+            button.style_context().add_class("viewer-segment");
             if (player.speed() - value).abs() < 1e-3 {
                 button.style_context().add_class("active");
             }
@@ -3204,125 +3285,119 @@ impl AppState {
             button.connect_clicked(move |_| {
                 if let Some(player) = st.data.video_player.borrow().clone() {
                     player.set_speed(value);
-                    let dock_label = if (value - 1.0).abs() < 1e-3 {
-                        "1.0×".to_string()
-                    } else {
-                        format!("{value:.2}×").replace("0×", "×")
-                    };
-                    st.video_speed_btn.set_label(&dock_label);
-                    st.video_speed_btn.set_tooltip_text(Some(&format!("Playback speed {value}x")));
                     st.refresh_tools_panel();
                 }
             });
             speed_row.pack_start(&button, true, true, 0);
         }
-        self.tools_box.pack_start(&speed_row, false, false, 4);
+        body.pack_start(&player_row("Speed", &speed_row), false, false, 0);
         let quality = Label::new(Some(&format!(
-            "Quality: {} · {} fps",
+            "{} · {} fps",
             player.resolution_text(),
             player.info.fps.round()
         )));
-        quality.set_xalign(0.0);
-        quality.style_context().add_class("viewer-panel-hint");
-        self.tools_box.pack_start(&quality, false, false, 4);
-        let loop_button = tool_button(
-            if player.loop_enabled().get() { "Loop video: on" } else { "Loop video: off" },
-            "Toggle looping video",
-        );
-        if player.loop_enabled().get() {
-            loop_button.style_context().add_class("active");
-        }
+        quality.style_context().add_class("viewer-player-value");
+        body.pack_start(&player_row("Quality", &quality), false, false, 0);
+        let loop_switch = gtk::Switch::new();
+        loop_switch.style_context().add_class("viewer-player-switch");
+        loop_switch.set_active(player.loop_enabled().get());
+        loop_switch.set_valign(Align::Center);
         let st = self.clone();
-        loop_button.connect_clicked(move |_| {
+        loop_switch.connect_state_set(move |_, enabled| {
             if let Some(player) = st.data.video_player.borrow().clone() {
-                let enabled = !player.loop_enabled().get();
                 player.loop_enabled().set(enabled);
                 st.video_loop_btn.style_context().remove_class("active");
                 if enabled {
                     st.video_loop_btn.style_context().add_class("active");
                 }
-                st.refresh_tools_panel();
             }
+            glib::Propagation::Proceed
         });
-        self.tools_box.pack_start(&loop_button, false, false, 4);
+        body.pack_start(&player_row("Loop video", &loop_switch), false, false, 0);
 
-        self.tools_box
-            .pack_start(&section_label("AUDIO & CAPTIONS"), false, false, 2);
+        body.pack_start(&player_section("AUDIO & CAPTIONS"), false, false, 4);
         let audio_tracks = self.data.video_audio_tracks.borrow().clone();
-        if audio_tracks.is_empty() {
-            let label = Label::new(Some("No audio track"));
-            label.set_xalign(0.0);
-            label.style_context().add_class("viewer-panel-hint");
-            self.tools_box.pack_start(&label, false, false, 2);
-        } else {
-            for (index, track) in audio_tracks.iter().enumerate() {
-                let track_label = track.label.clone();
-                let button = tool_button(&track_label, "Choose audio track");
-                if player.audio_track() == track.ordinal {
-                    button.style_context().add_class("active");
-                }
-                let st = self.clone();
+        let current_audio = audio_tracks
+            .iter()
+            .find(|track| track.ordinal == player.audio_track())
+            .map(|track| track.label.clone())
+            .unwrap_or_else(|| "No audio track".into());
+        let audio_button = player_select_button(&current_audio);
+        let st = self.clone();
+        let options = audio_tracks.clone();
+        audio_button.connect_clicked(move |button| {
+            let menu = gtk::Menu::new();
+            for track in options.iter() {
+                let item = gtk::MenuItem::with_label(&track.label);
+                let st = st.clone();
                 let ordinal = track.ordinal;
-                let label_for_click = track_label.clone();
-                button.connect_clicked(move |_| {
+                item.connect_activate(move |_| {
                     if let Some(player) = st.data.video_player.borrow().clone() {
                         player.set_audio_track(ordinal);
-                        st.video_audio_btn.set_label(&format!("Audio {}", index + 1));
-                        st.video_audio_btn.set_tooltip_text(Some(&label_for_click));
                         st.refresh_tools_panel();
                     }
                 });
-                self.tools_box.pack_start(&button, false, false, 2);
+                menu.append(&item);
             }
-        }
-        let subtitle_tracks = self.data.video_subtitle_tracks.borrow().clone();
-        let off = tool_button("Subtitles: off", "Turn subtitles off");
-        if self.data.video_subtitle_index.get() < 0 {
-            off.style_context().add_class("active");
-        }
-        let st = self.clone();
-        off.connect_clicked(move |_| {
-            if let Some(player) = st.data.video_player.borrow().clone() {
-                player.set_subtitles(Vec::new());
-                *st.data.video_subtitle_text.borrow_mut() = None;
-                st.data.video_subtitle_index.set(-1);
-                st.video_sub_btn.set_label("CC");
-                st.video_sub_btn.set_tooltip_text(Some("Subtitles off"));
-                st.video_sub_btn.style_context().remove_class("active");
-                st.canvas.queue_draw();
-                st.refresh_tools_panel();
-            }
+            menu.show_all();
+            menu.popup_at_widget(button, gdk::Gravity::SouthEast, gdk::Gravity::NorthEast, None);
         });
-        self.tools_box.pack_start(&off, false, false, 2);
-        for (index, track) in subtitle_tracks.iter().enumerate() {
-            let button = tool_button(&track.label, "Choose subtitles");
-            if self.data.video_subtitle_index.get() == index as isize {
-                button.style_context().add_class("active");
+        audio_button.set_sensitive(!audio_tracks.is_empty());
+        body.pack_start(&player_row("Audio track", &audio_button), false, false, 0);
+
+        let subtitle_tracks = self.data.video_subtitle_tracks.borrow().clone();
+        let sub_index = self.data.video_subtitle_index.get();
+        let sub_label = if sub_index >= 0 {
+            subtitle_tracks
+                .get(sub_index as usize)
+                .map(|track| track.label.clone())
+                .unwrap_or_else(|| "Off".into())
+        } else {
+            "Off".into()
+        };
+        let sub_button = player_select_button(&sub_label);
+        let st = self.clone();
+        let options = subtitle_tracks.clone();
+        sub_button.connect_clicked(move |button| {
+            let menu = gtk::Menu::new();
+            let off = gtk::MenuItem::with_label("Off");
+            {
+                let st = st.clone();
+                off.connect_activate(move |_| {
+                    if let Some(player) = st.data.video_player.borrow().clone() {
+                        player.set_subtitles(Vec::new());
+                        *st.data.video_subtitle_text.borrow_mut() = None;
+                        st.data.video_subtitle_index.set(-1);
+                        st.video_sub_btn.set_label("CC");
+                        st.video_sub_btn.style_context().remove_class("active");
+                        st.canvas.queue_draw();
+                        st.refresh_tools_panel();
+                    }
+                });
             }
-            let st = self.clone();
-            let source = track.source.clone();
-            let label = track.label.clone();
-            button.connect_clicked(move |_| {
-                if let Some(player) = st.data.video_player.borrow().clone() {
-                    let cues = load_subtitle_cues(&player.path, &source);
-                    player.set_subtitles(cues);
-                    st.data.video_subtitle_index.set(index as isize);
-                    st.video_sub_btn.set_label(&format!("CC {}", index + 1));
-                    st.video_sub_btn.set_tooltip_text(Some(&label));
-                    st.video_sub_btn.style_context().add_class("active");
-                    st.canvas.queue_draw();
-                    st.refresh_tools_panel();
-                }
-            });
-            self.tools_box.pack_start(&button, false, false, 2);
-        }
-        if subtitle_tracks.is_empty() {
-            let label = Label::new(Some("No embedded or sidecar subtitles found."));
-            label.set_xalign(0.0);
-            label.set_line_wrap(true);
-            label.style_context().add_class("viewer-panel-hint");
-            self.tools_box.pack_start(&label, false, false, 2);
-        }
+            menu.append(&off);
+            for (index, track) in options.iter().enumerate() {
+                let item = gtk::MenuItem::with_label(&track.label);
+                let st = st.clone();
+                let source = track.source.clone();
+                item.connect_activate(move |_| {
+                    if let Some(player) = st.data.video_player.borrow().clone() {
+                        let cues = load_subtitle_cues(&player.path, &source);
+                        player.set_subtitles(cues);
+                        st.data.video_subtitle_index.set(index as isize);
+                        st.video_sub_btn.set_label(&format!("CC {}", index + 1));
+                        st.video_sub_btn.style_context().add_class("active");
+                        st.canvas.queue_draw();
+                        st.refresh_tools_panel();
+                    }
+                });
+                menu.append(&item);
+            }
+            menu.show_all();
+            menu.popup_at_widget(button, gdk::Gravity::SouthEast, gdk::Gravity::NorthEast, None);
+        });
+        sub_button.set_sensitive(!subtitle_tracks.is_empty());
+        body.pack_start(&player_row("Subtitles", &sub_button), false, false, 0);
     }
 
     fn build_reading_tools(&self) {
@@ -4642,14 +4717,52 @@ fn draw_presentation(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData
     }
 }
 
+fn stage_path(cr: &gtk::cairo::Context, w: f64, h: f64, bottom_left: f64, bottom_right: f64) {
+    let bl = bottom_left.clamp(0.0, w * 0.5).min(h * 0.5);
+    let br = bottom_right.clamp(0.0, w * 0.5).min(h * 0.5);
+    cr.new_sub_path();
+    cr.move_to(0.0, 0.0);
+    cr.line_to(w, 0.0);
+    if br > 0.0 {
+        cr.arc(w - br, h - br, br, 0.0, std::f64::consts::FRAC_PI_2);
+    } else {
+        cr.line_to(w, h);
+    }
+    if bl > 0.0 {
+        cr.arc(bl, h - bl, bl, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+    } else {
+        cr.line_to(0.0, h);
+    }
+    cr.close_path();
+}
+
 fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
     if data.presentation_active.get() {
         draw_presentation(cr, w, h, data);
         return;
     }
     let dark = preferences::is_dark();
+    let kind = data.kind.get();
+    let reader_book = kind.is_text_like() || kind == DocumentKind::Epub;
+    let left_panel = data.sidebar_visible.get()
+        && !reader_book
+        && !data.slideshow_active.get()
+        && !data.presentation_active.get()
+        && matches!(
+            kind,
+            DocumentKind::Pdf
+                | DocumentKind::Word
+                | DocumentKind::Sheet
+                | DocumentKind::Slides
+                | DocumentKind::Epub
+        );
+    let right_panel = data.tools_visible.get()
+        && !data.presentation_active.get()
+        && (kind.is_pdf() || kind.is_image() || kind.is_text_like() || kind == DocumentKind::Epub);
+    let bl = if left_panel { 0.0 } else { 12.0 };
+    let br = if right_panel { 0.0 } else { 12.0 };
     cr.save().ok();
-    rounded_rect_path(cr, 0.0, 0.0, w, h, 12.0);
+    stage_path(cr, w, h, bl, br);
     if dark {
         cr.set_source_rgb(17.0 / 255.0, 19.0 / 255.0, 25.0 / 255.0);
     } else {
@@ -4658,10 +4771,10 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
     let _ = cr.fill();
     cr.restore().ok();
 
-    if data.kind.get() == DocumentKind::Video {
+    if kind == DocumentKind::Video {
         cr.save().ok();
-        rounded_rect_path(cr, 0.0, 0.0, w, h - 56.0, 0.0);
-        cr.set_source_rgb(13.0 / 255.0, 16.0 / 255.0, 23.0 / 255.0);
+        stage_path(cr, w, h - 56.0, 12.0, 12.0);
+        cr.set_source_rgb(11.0 / 255.0, 14.0 / 255.0, 20.0 / 255.0);
         let _ = cr.fill();
         cr.restore().ok();
         let mut frame_rect = None;
@@ -4676,8 +4789,9 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
             let x = (w - dw) * 0.5;
             let y = (h - 56.0 - dh) * 0.5;
             frame_rect = Some((x, y, dw, dh));
+            draw_soft_shadow(cr, x, y, dw, dh, 12.0, true);
             cr.save().ok();
-            rounded_rect_path(cr, x, y, dw, dh, 8.0);
+            rounded_rect_path(cr, x, y, dw, dh, 12.0);
             cr.clip();
             cr.translate(x, y);
             cr.scale(scale, scale);
@@ -5725,6 +5839,18 @@ fn install_css(window: &gtk::Window) {
 .viewer-topbar {{
     background-color: rgba(22, 25, 34, 0.22);
     border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    border-top-left-radius: 12px;
+    border-top-right-radius: 12px;
+}}
+.viewer-sidebar-panel {{
+    background-color: rgba(11, 13, 18, 0.34);
+    border-right: 1px solid rgba(255, 255, 255, 0.10);
+    border-bottom-left-radius: 12px;
+}}
+.viewer-tools-panel {{
+    background-color: rgba(11, 13, 18, 0.34);
+    border-left: 1px solid rgba(255, 255, 255, 0.10);
+    border-bottom-right-radius: 12px;
 }}
 .viewer-tabstrip {{
     background-color: rgba(22, 25, 34, 0.28);
@@ -5773,7 +5899,7 @@ fn install_css(window: &gtk::Window) {
     color: #F2F4F8;
 }}
 .viewer-pill-group .viewer-btn:hover {{ background-color: rgba(255, 255, 255, 0.18); }}
-.viewer-pill-label {{ font-size: 12px; color: #9EA6B5; padding: 0 4px; }}
+.viewer-pill-label {{ font-size: 12px; color: #9EA6B5; padding: 0 6px; }}
 .viewer-btn {{
     background: transparent;
     border: none;
@@ -5879,9 +6005,11 @@ fn install_css(window: &gtk::Window) {
 }}
 .viewer-stage-nav:hover {{ background-color: #1C202B; }}
 .viewer-video-dock {{
-    background-color: #0C1017;
+    background-color: #0B0E14;
     border-top: 1px solid rgba(255, 255, 255, 0.09);
-    padding: 6px 14px;
+    border-bottom-left-radius: 12px;
+    border-bottom-right-radius: 12px;
+    padding: 6px 16px;
 }}
 .viewer-video-dock label {{ color: #E6EDF5; font-size: 12px; }}
 .viewer-dock-btn {{
@@ -5901,6 +6029,88 @@ fn install_css(window: &gtk::Window) {
 .viewer-video-dock scale trough {{ background-color: rgba(255, 255, 255, 0.22); min-height: 4px; border-radius: 4px; }}
 .viewer-video-dock scale highlight {{ background-color: #007BFF; min-height: 4px; border-radius: 4px; }}
 .viewer-video-dock scale slider {{ background-color: #FFFFFF; min-height: 12px; min-width: 12px; border-radius: 999px; }}
+
+.viewer-video-dock .viewer-dock-btn {{
+    min-height: 32px;
+    min-width: 32px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #E6EDF5;
+    font-size: 12px;
+    box-shadow: none;
+}}
+.viewer-video-dock .viewer-dock-btn:hover {{ background-color: rgba(255, 255, 255, 0.16); }}
+.viewer-video-dock .viewer-dock-btn.active {{ background-color: #0A7CFF; border-color: #0A7CFF; color: #FFFFFF; }}
+.viewer-video-dock .viewer-dock-play {{
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0;
+    background-color: #F5F7FA;
+    border-color: transparent;
+    color: #0B0E14;
+    font-size: 13px;
+}}
+.viewer-video-dock .viewer-dock-play:hover {{ background-color: #FFFFFF; }}
+.viewer-video-dock .viewer-dock-time {{ color: #C9D2DE; font-size: 12px; padding: 0 4px; }}
+.viewer-video-dock .viewer-video-seek {{ padding: 0 4px; }}
+.viewer-video-dock scale trough {{ min-height: 4px; border-radius: 999px; }}
+.viewer-video-dock scale highlight {{ min-height: 4px; border-radius: 999px; }}
+
+.viewer-player-settings {{
+    background-color: rgba(27, 31, 41, 0.985);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.24);
+    color: #F2F4F8;
+}}
+.viewer-player-header {{
+    padding: 14px 16px 10px 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+}}
+.viewer-player-title {{ font-size: 16px; font-weight: 700; color: #F2F4F8; }}
+.viewer-player-close {{
+    min-height: 24px; min-width: 24px; padding: 0; font-size: 16px;
+    color: #9EA6B5; background-color: transparent; border: none; box-shadow: none;
+}}
+.viewer-player-close:hover {{ background-color: rgba(255, 255, 255, 0.10); }}
+.viewer-player-body {{ padding: 12px 16px 16px 16px; }}
+.viewer-player-section {{
+    font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
+    color: #8E98A8; margin-top: 4px;
+}}
+.viewer-player-row {{ min-height: 34px; }}
+.viewer-player-label {{ font-size: 12px; color: #C6CEDB; }}
+.viewer-player-value {{ font-size: 12px; color: #8E98A8; }}
+.viewer-player-icon {{ font-size: 12px; color: #9EA6B5; }}
+.viewer-player-slider trough {{ background-color: rgba(255, 255, 255, 0.18); min-height: 4px; border-radius: 999px; }}
+.viewer-player-slider highlight {{ background-color: #3B9BFF; min-height: 4px; border-radius: 999px; }}
+.viewer-player-slider slider {{ background-color: #3B9BFF; border: none; min-width: 13px; min-height: 13px; border-radius: 999px; }}
+.viewer-select-btn {{
+    background-color: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px; padding: 5px 10px; min-height: 28px;
+    color: #F2F4F8; font-size: 12px; box-shadow: none;
+}}
+.viewer-select-btn:hover {{ background-color: rgba(255, 255, 255, 0.12); }}
+.viewer-select-btn label {{ color: #F2F4F8; font-size: 12px; }}
+.viewer-select-chevron {{ color: #9EA6B5; font-size: 11px; }}
+.viewer-select-btn:disabled {{ opacity: 0.45; }}
+.viewer-segment-group {{ background-color: rgba(255, 255, 255, 0.07); border-radius: 8px; padding: 2px; }}
+.viewer-player-settings .viewer-segment {{
+    background-color: transparent; border: 1px solid transparent; border-radius: 6px;
+    padding: 4px 8px; min-height: 24px; min-width: 40px; color: #C6CEDB;
+    font-size: 11px; box-shadow: none;
+}}
+.viewer-player-settings .viewer-segment:hover {{ background-color: rgba(255, 255, 255, 0.10); }}
+.viewer-player-settings .viewer-segment.active {{ background-color: #3B9BFF; border-color: #3B9BFF; }}
+.viewer-player-settings .viewer-segment.active label {{ color: #FFFFFF; }}
+.viewer-player-switch slider {{
+    min-width: 16px; min-height: 16px; border-radius: 999px;
+    background-color: #FFFFFF; border: 1px solid rgba(0, 0, 0, 0.12);
+}}
+.viewer-player-switch trough {{ background-color: rgba(255, 255, 255, 0.20); border-radius: 999px; }}
+.viewer-player-switch:checked trough {{ background-color: #3B9BFF; }}
 .viewer-text-view {{
     background-color: rgba(17, 19, 25, 0.96);
     color: #E6EDF5;
@@ -5968,7 +6178,7 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
     font-weight: 600;
 }}
 .viewer-reader-bar .viewer-btn:hover {{ background-color: #C3D4EB; }}
-.viewer-reader-label {{ font-size: 11px; font-weight: 600; color: #0F141A; padding: 0 2px; }}
+.viewer-reader-label {{ font-size: 11px; font-weight: 600; color: #0F141A; padding: 0 6px; }}
 .viewer-reader-progress trough {{ background-color: #E3E7EE; border-radius: 999px; min-height: 3px; border: none; }}
 .viewer-reader-progress progress {{ background-color: #007BFF; border-radius: 999px; min-height: 3px; }}
 .viewer-present-bar {{
@@ -6002,9 +6212,9 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
 
 .viewer-round-btn {{
     border-radius: 999px;
-    min-height: 26px;
-    min-width: 26px;
-    padding: 0 6px;
+    min-height: 28px;
+    min-width: 28px;
+    padding: 0 9px;
     font-weight: 600;
     background-color: rgba(255, 255, 255, 0.10);
     border: 1px solid rgba(255, 255, 255, 0.12);
@@ -6069,6 +6279,18 @@ scrollbar slider {{
 .viewer-topbar {{
     background-color: rgba(251, 251, 253, 0.22);
     border-bottom: 1px solid rgba(0, 0, 0, 0.07);
+    border-top-left-radius: 12px;
+    border-top-right-radius: 12px;
+}}
+.viewer-sidebar-panel {{
+    background-color: rgba(251, 251, 253, 0.36);
+    border-right: 1px solid rgba(0, 0, 0, 0.08);
+    border-bottom-left-radius: 12px;
+}}
+.viewer-tools-panel {{
+    background-color: rgba(251, 251, 253, 0.36);
+    border-left: 1px solid rgba(0, 0, 0, 0.08);
+    border-bottom-right-radius: 12px;
 }}
 .viewer-tabstrip {{
     background-color: rgba(251, 251, 253, 0.28);
@@ -6119,7 +6341,7 @@ scrollbar slider {{
     font-weight: 600;
 }}
 .viewer-pill-group .viewer-btn:hover {{ background-color: #E2E8F0; }}
-.viewer-pill-label {{ font-size: 12px; color: #525866; padding: 0 4px; }}
+.viewer-pill-label {{ font-size: 12px; color: #525866; padding: 0 6px; }}
 .viewer-btn {{
     background: transparent;
     border: none;
@@ -6225,9 +6447,11 @@ scrollbar slider {{
 }}
 .viewer-stage-nav:hover {{ background-color: #FFFFFF; }}
 .viewer-video-dock {{
-    background-color: #0C1017;
+    background-color: #0B0E14;
     border-top: 1px solid rgba(255, 255, 255, 0.09);
-    padding: 6px 14px;
+    border-bottom-left-radius: 12px;
+    border-bottom-right-radius: 12px;
+    padding: 6px 16px;
 }}
 .viewer-video-dock label {{ color: #E6EDF5; font-size: 12px; }}
 .viewer-dock-btn {{
@@ -6247,6 +6471,88 @@ scrollbar slider {{
 .viewer-video-dock scale trough {{ background-color: rgba(255, 255, 255, 0.22); min-height: 4px; border-radius: 4px; }}
 .viewer-video-dock scale highlight {{ background-color: #007BFF; min-height: 4px; border-radius: 4px; }}
 .viewer-video-dock scale slider {{ background-color: #FFFFFF; min-height: 12px; min-width: 12px; border-radius: 999px; }}
+
+.viewer-video-dock .viewer-dock-btn {{
+    min-height: 32px;
+    min-width: 32px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #E6EDF5;
+    font-size: 12px;
+    box-shadow: none;
+}}
+.viewer-video-dock .viewer-dock-btn:hover {{ background-color: rgba(255, 255, 255, 0.16); }}
+.viewer-video-dock .viewer-dock-btn.active {{ background-color: #0A7CFF; border-color: #0A7CFF; color: #FFFFFF; }}
+.viewer-video-dock .viewer-dock-play {{
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0;
+    background-color: #F5F7FA;
+    border-color: transparent;
+    color: #0B0E14;
+    font-size: 13px;
+}}
+.viewer-video-dock .viewer-dock-play:hover {{ background-color: #FFFFFF; }}
+.viewer-video-dock .viewer-dock-time {{ color: #C9D2DE; font-size: 12px; padding: 0 4px; }}
+.viewer-video-dock .viewer-video-seek {{ padding: 0 4px; }}
+.viewer-video-dock scale trough {{ min-height: 4px; border-radius: 999px; }}
+.viewer-video-dock scale highlight {{ min-height: 4px; border-radius: 999px; }}
+
+.viewer-player-settings {{
+    background-color: rgba(255, 255, 255, 0.985);
+    border: 1px solid rgba(0, 0, 0, 0.10);
+    border-radius: 12px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.26), 0 2px 8px rgba(0, 0, 0, 0.12);
+    color: #0F141A;
+}}
+.viewer-player-header {{
+    padding: 14px 16px 10px 16px;
+    border-bottom: 1px solid rgba(0, 0, 0, 0.07);
+}}
+.viewer-player-title {{ font-size: 16px; font-weight: 700; color: #0F141A; }}
+.viewer-player-close {{
+    min-height: 24px; min-width: 24px; padding: 0; font-size: 16px;
+    color: #6B7280; background-color: transparent; border: none; box-shadow: none;
+}}
+.viewer-player-close:hover {{ background-color: rgba(0, 0, 0, 0.06); }}
+.viewer-player-body {{ padding: 12px 16px 16px 16px; }}
+.viewer-player-section {{
+    font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
+    color: #8A92A0; margin-top: 4px;
+}}
+.viewer-player-row {{ min-height: 34px; }}
+.viewer-player-label {{ font-size: 12px; color: #3C4350; }}
+.viewer-player-value {{ font-size: 12px; color: #77808E; }}
+.viewer-player-icon {{ font-size: 12px; color: #6B7280; }}
+.viewer-player-slider trough {{ background-color: #E4E8EF; min-height: 4px; border-radius: 999px; }}
+.viewer-player-slider highlight {{ background-color: #0A7CFF; min-height: 4px; border-radius: 999px; }}
+.viewer-player-slider slider {{ background-color: #0A7CFF; border: none; min-width: 13px; min-height: 13px; border-radius: 999px; }}
+.viewer-select-btn {{
+    background-color: #F7F8FA; border: 1px solid rgba(0, 0, 0, 0.10);
+    border-radius: 8px; padding: 5px 10px; min-height: 28px;
+    color: #0F141A; font-size: 12px; box-shadow: none;
+}}
+.viewer-select-btn:hover {{ background-color: #EEF1F5; }}
+.viewer-select-btn label {{ color: #0F141A; font-size: 12px; }}
+.viewer-select-chevron {{ color: #8A92A0; font-size: 11px; }}
+.viewer-select-btn:disabled {{ opacity: 0.45; }}
+.viewer-segment-group {{ background-color: rgba(0, 0, 0, 0.05); border-radius: 8px; padding: 2px; }}
+.viewer-player-settings .viewer-segment {{
+    background-color: transparent; border: 1px solid transparent; border-radius: 6px;
+    padding: 4px 8px; min-height: 24px; min-width: 40px; color: #3C4350;
+    font-size: 11px; box-shadow: none;
+}}
+.viewer-player-settings .viewer-segment:hover {{ background-color: rgba(0, 0, 0, 0.06); }}
+.viewer-player-settings .viewer-segment.active {{ background-color: #0A7CFF; border-color: #0A7CFF; }}
+.viewer-player-settings .viewer-segment.active label {{ color: #FFFFFF; }}
+.viewer-player-switch slider {{
+    min-width: 16px; min-height: 16px; border-radius: 999px;
+    background-color: #FFFFFF; border: 1px solid rgba(0, 0, 0, 0.12);
+}}
+.viewer-player-switch trough {{ background-color: #D7DDE6; border-radius: 999px; }}
+.viewer-player-switch:checked trough {{ background-color: #0A7CFF; }}
 .viewer-text-view {{
     background-color: rgba(255, 255, 255, 0.94);
     color: #14181F;
@@ -6312,7 +6618,7 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
     color: #0F141A;
 }}
 .viewer-reader-bar .viewer-btn:hover {{ background-color: #C3D4EB; }}
-.viewer-reader-label {{ font-size: 11px; font-weight: 600; color: #0F141A; padding: 0 2px; }}
+.viewer-reader-label {{ font-size: 11px; font-weight: 600; color: #0F141A; padding: 0 6px; }}
 .viewer-reader-progress trough {{ background-color: #E3E7EE; border-radius: 999px; min-height: 3px; border: none; }}
 .viewer-reader-progress progress {{ background-color: #007BFF; border-radius: 999px; min-height: 3px; }}
 .viewer-present-bar {{
@@ -6346,9 +6652,9 @@ checkbutton check:checked {{ background-color: #007BFF; border-color: #007BFF; c
 
 .viewer-round-btn {{
     border-radius: 999px;
-    min-height: 26px;
-    min-width: 26px;
-    padding: 0 6px;
+    min-height: 28px;
+    min-width: 28px;
+    padding: 0 9px;
     font-weight: 600;
     background-color: #EEF1F5;
     border: 1px solid #D8DEE7;
@@ -6547,7 +6853,9 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     content.set_vexpand(true);
 
     // ---- left rail only for structured documents ----
-    let sidebar = GlassSidebar::new(SIDEBAR_WIDTH);
+    let sidebar_root = Box::new(Orientation::Vertical, 0);
+    sidebar_root.set_width_request(SIDEBAR_WIDTH);
+    sidebar_root.style_context().add_class("viewer-sidebar-panel");
     let sidebar_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
     sidebar_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     sidebar_scroll.set_vexpand(true);
@@ -6557,8 +6865,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     sidebar_list.set_margin_start(4);
     sidebar_list.set_margin_end(4);
     sidebar_scroll.add(&sidebar_list);
-    sidebar.widget().pack_start(&sidebar_scroll, true, true, 0);
-    let sidebar_root = sidebar.widget().clone();
+    sidebar_root.pack_start(&sidebar_scroll, true, true, 0);
     sidebar_root.set_hexpand(false);
     sidebar_root.set_halign(Align::Start);
     hide_initially(&sidebar_root);
@@ -6752,14 +7059,15 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     overlay.add_overlay(&stage_prev_btn);
     overlay.add_overlay(&stage_next_btn);
 
-    // ---- video transport dock ----
-    let video_dock = Box::new(Orientation::Horizontal, 8);
+    // ---- video transport dock: flat solid bar below the 16:9 stage ----
+    let video_dock = Box::new(Orientation::Horizontal, 10);
     video_dock.set_halign(Align::Fill);
     video_dock.set_valign(Align::End);
     video_dock.set_size_request(-1, 56);
     video_dock.style_context().add_class("viewer-video-dock");
     let video_play_btn = Button::with_label("▶");
     video_play_btn.style_context().add_class("viewer-dock-btn");
+    video_play_btn.style_context().add_class("viewer-dock-play");
     video_play_btn.set_tooltip_text(Some("Play or pause video (Space)"));
     let video_back = Button::with_label("−10");
     video_back.style_context().add_class("viewer-dock-btn");
@@ -6768,8 +7076,9 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     video_fwd.style_context().add_class("viewer-dock-btn");
     video_fwd.set_tooltip_text(Some("Forward 10 seconds"));
     let video_time_lbl = Label::new(Some("0:00 / 0:00"));
+    video_time_lbl.style_context().add_class("viewer-dock-time");
     let video_seek = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 0.1);
-    video_seek.style_context().add_class("viewer-slider");
+    video_seek.style_context().add_class("viewer-video-seek");
     let video_mute_btn = Button::with_label("Vol");
     video_mute_btn.style_context().add_class("viewer-dock-btn");
     video_mute_btn.set_tooltip_text(Some("Mute or unmute audio"));
@@ -6778,16 +7087,13 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     video_loop_btn.set_tooltip_text(Some("Loop video"));
     let video_speed_btn = Button::with_label("1.0×");
     video_speed_btn.style_context().add_class("viewer-dock-btn");
-    video_speed_btn.set_tooltip_text(Some("Playback speed"));
     hide_initially(&video_speed_btn);
     let video_audio_btn = Button::with_label("Audio");
     video_audio_btn.style_context().add_class("viewer-dock-btn");
-    video_audio_btn.set_tooltip_text(Some("Audio track"));
     hide_initially(&video_audio_btn);
     let video_sub_btn = Button::with_label("CC");
     video_sub_btn.style_context().add_class("viewer-dock-btn");
     video_sub_btn.set_tooltip_text(Some("Subtitles"));
-    hide_initially(&video_sub_btn);
     let video_settings_btn = Button::with_label("⚙");
     video_settings_btn.style_context().add_class("viewer-dock-btn");
     video_settings_btn.set_tooltip_text(Some("Player settings"));
@@ -6798,7 +7104,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     video_dock.pack_start(&video_back, false, false, 0);
     video_dock.pack_start(&video_fwd, false, false, 0);
     video_dock.pack_start(&video_time_lbl, false, false, 4);
-    video_dock.pack_start(&video_seek, true, true, 0);
+    video_dock.pack_start(&video_seek, true, true, 6);
     video_dock.pack_start(&video_mute_btn, false, false, 0);
     video_dock.pack_start(&video_sub_btn, false, false, 0);
     video_dock.pack_start(&video_settings_btn, false, false, 0);
@@ -6807,6 +7113,31 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     video_dock.show_all();
     video_dock.set_visible(false);
     overlay.add_overlay(&video_dock);
+
+    // ---- Player settings floating card (video only, above the dock) ----
+    let video_settings_card = Box::new(Orientation::Vertical, 0);
+    video_settings_card.set_halign(Align::End);
+    video_settings_card.set_valign(Align::End);
+    video_settings_card.set_margin_end(24);
+    video_settings_card.set_margin_bottom(72);
+    video_settings_card.set_size_request(316, -1);
+    video_settings_card.style_context().add_class("viewer-player-settings");
+    let settings_header = Box::new(Orientation::Horizontal, 8);
+    settings_header.style_context().add_class("viewer-player-header");
+    let settings_title = Label::new(Some("Player settings"));
+    settings_title.set_xalign(0.0);
+    settings_title.set_hexpand(true);
+    settings_title.style_context().add_class("viewer-player-title");
+    let video_settings_close = round_tool_button("×", "Close player settings");
+    video_settings_close.style_context().add_class("viewer-player-close");
+    settings_header.pack_start(&settings_title, true, true, 0);
+    settings_header.pack_start(&video_settings_close, false, false, 0);
+    video_settings_card.pack_start(&settings_header, false, false, 0);
+    let video_settings_body = Box::new(Orientation::Vertical, 8);
+    video_settings_body.style_context().add_class("viewer-player-body");
+    video_settings_card.pack_start(&video_settings_body, false, false, 0);
+    hide_initially(&video_settings_card);
+    overlay.add_overlay(&video_settings_card);
 
     // ---- presentation controls: hideable pill and PowerPoint-style corner arrows ----
     let present_bar = Box::new(Orientation::Horizontal, 8);
@@ -6845,8 +7176,10 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
 
     content.pack_start(&overlay, true, true, 0);
 
-    // ---- docked right tools / inspector panel (native glass surface) ----
-    let tools_sidebar = GlassSidebar::new(TOOLS_WIDTH);
+    // ---- docked right tools / inspector panel ----
+    let tools_root = Box::new(Orientation::Vertical, 0);
+    tools_root.set_width_request(TOOLS_WIDTH);
+    tools_root.style_context().add_class("viewer-tools-panel");
     let tools_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
     tools_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     tools_scroll.set_vexpand(true);
@@ -6855,8 +7188,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let tools_box = Box::new(Orientation::Vertical, 6);
     tools_box.style_context().add_class("viewer-tools");
     tools_scroll.add(&tools_box);
-    tools_sidebar.widget().pack_start(&tools_scroll, true, true, 0);
-    let tools_root = tools_sidebar.widget().clone();
+    tools_root.pack_start(&tools_scroll, true, true, 0);
     tools_root.set_hexpand(false);
     tools_root.set_halign(Align::End);
     hide_initially(&tools_root);
@@ -6946,6 +7278,8 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         stage_prev_btn,
         stage_next_btn,
         video_dock,
+        video_settings_card: video_settings_card.clone(),
+        video_settings_body: video_settings_body.clone(),
         video_play_btn: video_play_btn.clone(),
         video_time_lbl: video_time_lbl.clone(),
         video_seek: video_seek.clone(),
@@ -7015,6 +7349,8 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
                     margin_ratio: crate::reader::margin_ratio(&st.data.reading_margins.borrow()),
                     paper: st.data.reading_paper.borrow().clone(),
                     dark_theme: preferences::is_dark(),
+                    bottom_left: 12.0,
+                    bottom_right: if st.data.tools_visible.get() { 0.0 } else { 12.0 },
                 };
                 if st.data.reader_flip_active.get() {
                     crate::reader::draw_book_transition(
@@ -7333,15 +7669,12 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
             }
         });
         let st = state.clone();
-        video_settings_btn.connect_clicked(move |_| {
-            if st.data.tools_visible.get() {
-                st.data.tools_visible.set(false);
-                st.tools_root.set_visible(false);
-            } else {
-                st.data.tools_visible.set(true);
-                reveal(&st.tools_root);
-                st.refresh_tools_panel();
-            }
+        video_settings_btn.connect_clicked(move |_| st.toggle_video_settings());
+        let st = state.clone();
+        video_settings_close.connect_clicked(move |_| {
+            st.data.tools_visible.set(false);
+            st.video_settings_card.set_visible(false);
+            st.update_nav_controls();
         });
         let st = state.clone();
         video_full.connect_clicked(move |_| st.toggle_fullscreen());
