@@ -265,6 +265,7 @@ version = "0.1.0"
 dependencies = [
  "finn-session-client",
  "finn-ui",
+ "flate2",
  "gtk",
  "image",
  "quick-xml",

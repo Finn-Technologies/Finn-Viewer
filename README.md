@@ -12,6 +12,8 @@ Standalone FinnOS glass image viewer built on `finn-ui` (`GlassWindow`, `WindowC
 - Automatic directory sibling discovery for Prev/Next image browsing
 - Document engine bridge: PDF and Word/ODT/RTF, xlsx/ods, pptx/ppt pages rendered through `finn-doc-engine` with the existing Rust CraftLibs stack (display-only Office, full PDF working-copy tools: annotations, pages, forms, metadata, watermark, redaction, compress, protected copy, extract/merge, undo/redo, save copy)
 - Native Rust readers for text, Markdown, HTML, CSV/TSV and EPUB; image editing filters, crop, paint and export; drag-and-drop open; search, text selection and printing
+- Video playback through ffmpeg/ffplay with a dark cinematic stage and bottom transport dock; animated GIF playback; multi-tab session restore; overflow menu; reading size/paper settings; image resize/quality export and image-to-PDF
+- Redesigned UI following `Viewer.pen`: 48 px glass topbar with grouped pills, conditional tab strip, 248 px rail only for structured documents, bottom photo gallery strip with selection ring and on-image arrows, docked 308 px inspector
 - Migration plan and remaining gaps: see [MIGRATION.md](MIGRATION.md)
 
 ## Build & Test

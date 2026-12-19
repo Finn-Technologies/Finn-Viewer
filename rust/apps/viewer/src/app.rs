@@ -3,7 +3,10 @@
 //! with a glass page/gallery rail and a PDF tools panel. Documents are rendered
 //! by the existing Rust engine daemon; CraftLibs stay in that backend.
 
+use crate::animation::load_gif;
 use crate::content::{self, Chapter, CsvTable};
+use crate::pdf_export::save_image_as_pdf;
+use crate::video::VideoPlayer;
 use crate::document::DocumentKind;
 use crate::engine::{
     as_bool_dirty, redo_label, undo_label, EngineClient, TextBox, TextResult,
@@ -37,7 +40,7 @@ use std::{
     rc::Rc,
 };
 
-const SIDEBAR_WIDTH: i32 = 224;
+const SIDEBAR_WIDTH: i32 = 248;
 const TOOLS_WIDTH: i32 = 308;
 const HUD_HEIGHT: f64 = 62.0;
 
@@ -184,6 +187,19 @@ struct ViewerData {
     tools_visible: Cell<bool>,
     render_busy: Cell<bool>,
     render_deferred: Cell<bool>,
+    tabs: RefCell<Vec<PathBuf>>,
+    active_tab: Cell<usize>,
+    tab_syncing: Cell<bool>,
+    gif_frames: RefCell<Vec<(gtk::gdk_pixbuf::Pixbuf, u32)>>,
+    gif_index: Cell<usize>,
+    gif_timer: RefCell<Option<glib::SourceId>>,
+    gif_playing: Cell<bool>,
+    video_player: RefCell<Option<Rc<VideoPlayer>>>,
+    video_frame: RefCell<Option<gtk::gdk_pixbuf::Pixbuf>>,
+    video_timer: RefCell<Option<glib::SourceId>>,
+    reading_scale: Cell<i32>,
+    reading_paper: RefCell<String>,
+    video_seeking: Cell<bool>,
 }
 
 impl Default for ViewerData {
@@ -260,6 +276,19 @@ impl Default for ViewerData {
             tools_visible: Cell::new(false),
             render_busy: Cell::new(false),
             render_deferred: Cell::new(false),
+            tabs: RefCell::new(Vec::new()),
+            active_tab: Cell::new(0),
+            tab_syncing: Cell::new(false),
+            gif_frames: RefCell::new(Vec::new()),
+            gif_index: Cell::new(0),
+            gif_timer: RefCell::new(None),
+            gif_playing: Cell::new(true),
+            video_player: RefCell::new(None),
+            video_frame: RefCell::new(None),
+            video_timer: RefCell::new(None),
+            reading_scale: Cell::new(100),
+            reading_paper: RefCell::new("system".into()),
+            video_seeking: Cell::new(false),
         }
     }
 }
@@ -322,6 +351,24 @@ struct AppState {
     search_prev: Button,
     search_next: Button,
     search_close: Button,
+    tab_strip: Box,
+    tab_bar: Box,
+    gallery_strip: Box,
+    gallery_box: Box,
+    gallery_scroll: ScrolledWindow,
+    stage_prev_btn: Button,
+    stage_next_btn: Button,
+    video_dock: Box,
+    video_play_btn: Button,
+    video_time_lbl: Label,
+    video_seek: gtk::Scale,
+    video_mute_btn: Button,
+    video_loop_btn: Button,
+    overflow_btn: Button,
+    overflow_menu: gtk::Menu,
+    nav_pill: Box,
+    zoom_pill: Box,
+    left_title_box: Box,
 }
 
 fn hide_initially(widget: &impl IsA<gtk::Widget>) {
@@ -517,7 +564,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn stage_content_height(data: &ViewerData, h: f64) -> f64 {
+    let kind = data.kind.get();
+    if kind.is_image() && data.gallery.borrow().len() > 1 && !data.slideshow_active.get() {
+        (h - 100.0).max(120.0)
+    } else if kind == DocumentKind::Video {
+        (h - 60.0).max(120.0)
+    } else {
+        h
+    }
+}
+
 fn image_scale_for(data: &ViewerData, w: f64, h: f64) -> f64 {
+    let h = stage_content_height(data, h);
     let Some(ref pb) = *data.pixbuf.borrow() else {
         return 1.0;
     };
@@ -539,6 +598,7 @@ fn image_content_rect(data: &ViewerData, w: f64, h: f64) -> (f64, f64, f64, f64)
     let Some(ref pb) = *data.pixbuf.borrow() else {
         return (0.0, 0.0, 0.0, 0.0);
     };
+    let h = stage_content_height(data, h);
     let iw = f64::from(pb.width());
     let ih = f64::from(pb.height());
     let scale = image_scale_for(data, w, h);
@@ -574,8 +634,8 @@ fn fit_scale_for_pages(data: &ViewerData, w: f64, h: f64) -> f64 {
     if indices.is_empty() {
         return 1.0;
     }
-    let usable_w = (w - 40.0).max(80.0);
-    let usable_h = (h - HUD_HEIGHT - 28.0).max(80.0);
+    let usable_w = (w - 72.0).max(80.0);
+    let usable_h = (h - 48.0).max(80.0);
     let gap = if indices.len() > 1 { 12.0 } else { 0.0 };
     let total_w: f64 = indices
         .iter()
@@ -617,9 +677,9 @@ fn layout_engine_pages(data: &ViewerData, w: f64, h: f64) -> Vec<PageLayout> {
         .fold(0.0_f64, f64::max);
     let total_w = total_w_pt * scale;
     let max_h = max_h_pt * scale;
-    let usable_h = h - HUD_HEIGHT - 16.0;
+    let usable_h = h - 24.0;
     let x_start = (w - total_w) * 0.5;
-    let y_top = 14.0 + (usable_h - max_h).max(0.0) * 0.5;
+    let y_top = 12.0 + (usable_h - max_h).max(0.0) * 0.5;
     let mut layouts = Vec::new();
     let mut cursor_x = x_start;
     for page in indices {
@@ -745,6 +805,8 @@ impl AppState {
 
     fn load_path(&self, path: PathBuf) {
         self.stop_slideshow();
+        self.stop_video();
+        self.stop_gif_animation();
         self.engine.borrow_mut().close_document();
         self.clear_document_views();
         let kind = DocumentKind::from_path(&path);
@@ -767,6 +829,20 @@ impl AppState {
         self.dims_lbl.set_text(kind.label());
         self.hide_notice();
 
+        let structured = matches!(
+            kind,
+            DocumentKind::Pdf
+                | DocumentKind::Word
+                | DocumentKind::Sheet
+                | DocumentKind::Slides
+                | DocumentKind::Epub
+        );
+        self.data.sidebar_visible.set(structured);
+        self.sidebar_root.set_visible(structured);
+        self.data.tools_visible.set(false);
+        self.tools_scroll.set_visible(false);
+        self.data.gif_frames.borrow_mut().clear();
+        self.rebuild_gallery_strip();
         match kind {
             DocumentKind::Image => self.load_image(&path),
             DocumentKind::Pdf
@@ -778,13 +854,7 @@ impl AppState {
             }
             DocumentKind::Csv => self.load_csv_document(&path),
             DocumentKind::Epub => self.load_epub_document(&path),
-            DocumentKind::Video => {
-                self.show_notice(
-                    "Video",
-                    "Video playback is not connected in the Rust viewer yet. The Qt viewer still plays local clips.",
-                );
-                self.update_nav_controls();
-            }
+            DocumentKind::Video => self.load_video_document(&path),
             DocumentKind::Unsupported => {
                 self.show_notice(
                     "Unsupported file",
@@ -801,6 +871,11 @@ impl AppState {
     }
 
     fn clear_document_views(&self) {
+        self.stop_video();
+        self.stop_gif_animation();
+        self.video_dock.set_visible(false);
+        self.hud.set_visible(true);
+        self.gallery_strip.set_visible(false);
         *self.data.pixbuf.borrow_mut() = None;
         *self.data.rendered.borrow_mut() = None;
         *self.data.pages.borrow_mut() = Vec::new();
@@ -862,6 +937,23 @@ impl AppState {
                 self.dims_lbl.set_text(&dims);
                 *self.data.pixbuf.borrow_mut() = Some(pixbuf.clone());
                 *self.data.rendered.borrow_mut() = Some(pixbuf);
+                if let Some(animation) = load_gif(path) {
+                    let mut frames = Vec::new();
+                    for frame in animation.frames {
+                        if let Some(pixbuf) = image_edit::rgba_to_pixbuf(&frame.image) {
+                            frames.push((pixbuf, frame.delay_ms));
+                        }
+                    }
+                    if frames.len() > 1 {
+                        if let Some((first, _)) = frames.first().cloned() {
+                            *self.data.rendered.borrow_mut() = Some(first);
+                        }
+                        *self.data.gif_frames.borrow_mut() = frames;
+                        self.data.gif_index.set(0);
+                        self.data.gif_playing.set(true);
+                        self.start_gif_animation();
+                    }
+                }
                 let (gallery, index) = collect_neighbors(path);
                 *self.data.gallery.borrow_mut() = gallery;
                 self.data.gallery_index.set(index.unwrap_or(0));
@@ -875,6 +967,8 @@ impl AppState {
                 self.data.flip_v.set(false);
                 self.hide_notice();
                 self.canvas.set_visible(true);
+                self.rebuild_gallery_strip();
+                self.update_nav_controls();
                 self.canvas.queue_draw();
             }
             Err(error) => {
@@ -956,6 +1050,7 @@ impl AppState {
                 };
                 let buffer = self.text_view.buffer().expect("text view buffer");
                 buffer.set_text(&text);
+                self.apply_reading_style();
                 self.text_scroll.set_no_show_all(false);
                 reveal(&self.text_scroll);
                 self.canvas.set_visible(false);
@@ -1059,6 +1154,7 @@ impl AppState {
         };
         let buffer = self.text_view.buffer().expect("text view buffer");
         buffer.set_text(&text);
+        self.apply_reading_style();
         self.dims_lbl.set_text(&format!(
             "EPUB · Chapter {} of {}",
             index + 1,
@@ -1502,6 +1598,49 @@ impl AppState {
         self.apply_image_edits();
     }
 
+    fn rebuild_gallery_strip(&self) {
+        for child in self.gallery_box.children() {
+            self.gallery_box.remove(&child);
+        }
+        let kind = self.data.kind.get();
+        let gallery = self.data.gallery.borrow().clone();
+        let current = self.data.gallery_index.get();
+        let show = kind.is_image() && gallery.len() > 1 && !self.data.slideshow_active.get();
+        if show {
+            let st = self.clone();
+            for (index, path) in gallery.iter().take(200).enumerate() {
+                let button = Button::new();
+                button.set_relief(gtk::ReliefStyle::None);
+                button.set_tooltip_text(path.file_name().and_then(|name| name.to_str()));
+                button.style_context().add_class("viewer-gallery-thumb");
+                if index == current {
+                    button.style_context().add_class("active");
+                }
+                let image = match media::load_image_file_at_scale(path, 204, 136, true) {
+                    Ok(pixbuf) => {
+                        let clipped = media::clip_rounded_pixbuf(&pixbuf, 6.0).unwrap_or(pixbuf);
+                        gtk::Image::from_pixbuf(Some(&clipped))
+                    }
+                    Err(_) => gtk::Image::from_icon_name(Some("image-missing"), gtk::IconSize::LargeToolbar),
+                };
+                image.set_pixel_size(68);
+                button.add(&image);
+                let st_click = st.clone();
+                let target = path.clone();
+                button.connect_clicked(move |_| {
+                    st_click.load_path(target.clone());
+                });
+                self.gallery_box.pack_start(&button, false, false, 0);
+            }
+            self.gallery_box.show_all();
+        }
+        if show {
+            reveal(&self.gallery_strip);
+        } else {
+            self.gallery_strip.set_visible(false);
+        }
+    }
+
     fn update_info_card(&self) {
         let kind = self.data.kind.get();
         let path = self.data.path.borrow().clone();
@@ -1535,8 +1674,17 @@ impl AppState {
                         (false, true) => "Vertical",
                         (false, false) => "None",
                     };
+                    let mut extra = String::new();
+                    if !self.data.gif_frames.borrow().is_empty() {
+                        extra = format!(
+                            "\nFrames: {} (frame {} · {})",
+                            self.data.gif_frames.borrow().len(),
+                            self.data.gif_index.get() + 1,
+                            if self.data.gif_playing.get() { "playing" } else { "paused" }
+                        );
+                    }
                     format!(
-                        "File: {}\nFormat: {}\nDimensions: {}\nSize: {}\nZoom: {zoom}%  ·  Rotation: {}°\nFlip: {flips}\nPath: {}",
+                        "File: {}\nFormat: {}\nDimensions: {}\nSize: {}\nZoom: {zoom}%  ·  Rotation: {}°\nFlip: {flips}{extra}\nPath: {}",
                         path.as_ref()
                             .and_then(|p| p.file_name())
                             .map(|n| n.to_string_lossy().to_string())
@@ -1583,6 +1731,25 @@ impl AppState {
                 ));
                 for warning in &engine.warnings {
                     lines.push(format!("Note: {warning}"));
+                }
+                lines.push(format!("Path: {path_text}"));
+                lines.join("\n")
+            }
+            DocumentKind::Video => {
+                let mut lines = vec![
+                    format!("File: {}", self.filename_lbl.text()),
+                    format!("Format: {}", self.data.format_name.borrow()),
+                    format!("Size: {}", format_bytes(self.data.file_size.get())),
+                ];
+                if let Some(player) = self.data.video_player.borrow().as_ref() {
+                    lines.push(format!("Resolution: {} × {}", player.info.width, player.info.height));
+                    lines.push(format!("Duration: {}", VideoPlayer::format_time(player.info.duration)));
+                    lines.push(format!(
+                        "Position: {} / {}",
+                        VideoPlayer::format_time(player.current_time()),
+                        VideoPlayer::format_time(player.info.duration)
+                    ));
+                    lines.push(format!("Playback: {}", if player.is_playing() { "playing" } else { "paused" }));
                 }
                 lines.push(format!("Path: {path_text}"));
                 lines.join("\n")
@@ -1635,40 +1802,83 @@ impl AppState {
         let paged = kind.is_paged();
         let page_count = self.data.pages.borrow().len();
         let chapters = self.data.chapters.borrow().len();
+        let structured = paged || kind == DocumentKind::Epub;
+        let text_like = kind.is_text_like() || kind == DocumentKind::Epub;
+        self.hud.set_visible(false);
+        self.video_dock
+            .set_visible(kind == DocumentKind::Video && !self.data.slideshow_active.get());
+        if kind == DocumentKind::Video {
+            self.video_dock.show_all();
+        }
+        self.gallery_strip.set_visible(false);
+        if has_image && self.data.gallery.borrow().len() > 1 && !self.data.slideshow_active.get() {
+            reveal(&self.gallery_strip);
+        }
+        let show_stage_nav = has_image && self.data.gallery.borrow().len() > 1
+            && !self.data.slideshow_active.get();
+        self.stage_prev_btn.set_visible(show_stage_nav);
+        self.stage_next_btn.set_visible(show_stage_nav);
+        if show_stage_nav {
+            reveal(&self.stage_prev_btn);
+            reveal(&self.stage_next_btn);
+        }
+        let structured_visible = structured && self.data.sidebar_visible.get()
+            && !self.data.slideshow_active.get();
+        if structured_visible {
+            reveal(&self.sidebar_root);
+        } else {
+            self.sidebar_root.set_visible(false);
+        }
+        self.sidebar_btn.set_visible(structured && self.data.kind.get() != DocumentKind::Video);
         self.slideshow_btn
             .set_visible(kind.is_image() && self.data.gallery.borrow().len() > 1);
         self.edit_btn.set_visible(kind.is_image());
         self.tools_btn
-            .set_visible(kind.is_pdf() && !self.data.read_only.get());
+            .set_visible(kind.is_pdf() && !self.data.read_only.get() || text_like);
         self.find_btn
             .set_visible(paged || kind == DocumentKind::Epub || kind.is_text_like());
         self.save_btn
-            .set_visible(kind.is_image() || (kind.is_pdf() && !self.data.read_only.get()));
-        self.save_btn
-            .set_sensitive(kind.is_image() && has_image || kind.is_pdf() && !self.data.read_only.get());
+            .set_visible(kind.is_image() || (kind.is_pdf() && !self.data.read_only.get()) || kind == DocumentKind::Video);
+        self.save_btn.set_sensitive(
+            kind.is_image() && has_image
+                || kind.is_pdf() && !self.data.read_only.get()
+                || kind == DocumentKind::Video,
+        );
         self.print_btn.set_visible(has_image || paged);
         self.print_btn.set_sensitive(has_image || paged);
-        self.zoom_out_btn.set_visible(has_image || paged);
-        self.zoom_lbl.set_visible(has_image || paged);
-        self.zoom_in_btn.set_visible(has_image || paged);
-        self.fit_btn.set_visible(has_image || paged);
+        self.info_btn.set_visible(true);
+        let show_nav = has_image || paged || (kind == DocumentKind::Epub && chapters > 0);
+        self.nav_pill.set_visible(show_nav);
+        let show_zoom = has_image || paged;
+        self.zoom_pill.set_visible(show_zoom);
+        self.zoom_out_btn.set_visible(show_zoom);
+        self.zoom_lbl.set_visible(show_zoom);
+        self.zoom_in_btn.set_visible(show_zoom);
+        self.fit_btn.set_visible(show_zoom);
         self.rot_l_btn.set_visible(has_image);
         self.rot_r_btn.set_visible(has_image);
+        self.prev_btn.set_visible(has_image || paged || (kind == DocumentKind::Epub && chapters > 0));
+        self.next_btn.set_visible(has_image || paged || (kind == DocumentKind::Epub && chapters > 0));
         self.page_entry.set_visible(paged && page_count > 0);
         self.page_total.set_visible(paged && page_count > 0);
         self.two_page_btn.set_visible(paged && page_count > 1);
-        self.prev_btn.set_visible(has_image || paged || chapters > 0);
-        self.next_btn.set_visible(has_image || paged || chapters > 0);
-        self.info_btn.set_visible(true);
-        self.prev_btn
-            .set_sensitive(has_image && self.data.gallery.borrow().len() > 1
+        self.prev_btn.set_sensitive(
+            has_image && self.data.gallery.borrow().len() > 1
                 || paged && self.data.current_page.get() > 0
-                || kind == DocumentKind::Epub && self.data.chapter_index.get() > 0);
-        self.next_btn
-            .set_sensitive(has_image && self.data.gallery.borrow().len() > 1
-                || paged && self.data.current_page.get() + 1 < page_count
-                || kind == DocumentKind::Epub
-                    && self.data.chapter_index.get() + 1 < chapters);
+                || kind == DocumentKind::Epub && self.data.chapter_index.get() > 0,
+        );
+        let next_page_ok = if self.data.two_page.get() {
+            let current = self.data.current_page.get();
+            let start = current - (current % 2);
+            start + 2 < page_count
+        } else {
+            self.data.current_page.get() + 1 < page_count
+        };
+        self.next_btn.set_sensitive(
+            has_image && self.data.gallery.borrow().len() > 1
+                || paged && next_page_ok
+                || kind == DocumentKind::Epub && self.data.chapter_index.get() + 1 < chapters,
+        );
         let label = if has_image {
             let w = f64::from(self.canvas.allocated_width().max(1));
             let h = f64::from(self.canvas.allocated_height().max(1));
@@ -1684,47 +1894,62 @@ impl AppState {
                 self.page_entry
                     .set_text(&(self.data.current_page.get() + 1).to_string());
             }
-            self.page_total.set_text(&format!("/ {page_count}"));
+            self.page_total.set_text(&format!("of {page_count}"));
         } else {
             self.page_total.set_text("");
         }
         let mut subtitle = if has_image {
-            let dims = self
-                .data
-                .pixbuf
-                .borrow()
-                .as_ref()
-                .map(|pb| format!("{} × {} · {}", pb.width(), pb.height(), self.data.format_name.borrow()))
-                .unwrap_or_default();
-            dims
+            let mut parts = vec![self.data.format_name.borrow().clone()];
+            if let Some(ref pb) = *self.data.pixbuf.borrow() {
+                parts.push(format!("{} × {}", pb.width(), pb.height()));
+            }
+            parts.push(format_bytes(self.data.file_size.get()));
+            if self.data.gallery.borrow().len() > 1 {
+                parts.push(format!("{} of {}", self.data.gallery_index.get() + 1, self.data.gallery.borrow().len()));
+            }
+            if !self.data.gif_frames.borrow().is_empty() {
+                parts.push(format!(
+                    "Frame {} of {}",
+                    self.data.gif_index.get() + 1,
+                    self.data.gif_frames.borrow().len()
+                ));
+            }
+            if self.data.flip_h.get() || self.data.flip_v.get() {
+                parts.push("Flipped".into());
+            }
+            parts.join(" · ")
         } else if paged && page_count > 0 {
-            let page = self.data.current_page.get().min(page_count - 1) + 1;
-            let tool = if self.data.pdf_tool.get() != PdfTool::Select {
-                format!(" · {}", self.data.pdf_tool.get().label())
-            } else {
-                String::new()
-            };
-            format!("{} · Page {page} of {page_count}{tool}", kind.label())
+            let mut parts = vec![
+                kind.label().to_string(),
+                format!("{page_count} page{}", if page_count == 1 { "" } else { "s" }),
+                format_bytes(self.data.file_size.get()),
+            ];
+            if self.data.dirty.get() {
+                parts.push("Edited".into());
+            }
+            if self.data.pdf_tool.get() != PdfTool::Select {
+                parts.push(self.data.pdf_tool.get().label().to_string());
+            }
+            parts.join(" · ")
         } else if kind == DocumentKind::Epub && chapters > 0 {
             format!(
-                "EPUB · Chapter {} of {chapters}",
-                self.data.chapter_index.get().min(chapters - 1) + 1
+                "EPUB · Chapter {} of {chapters} · {}",
+                self.data.chapter_index.get().min(chapters - 1) + 1,
+                format_bytes(self.data.file_size.get())
             )
+        } else if kind == DocumentKind::Video {
+            self.dims_lbl.text().to_string()
         } else {
-            kind.label().to_string()
+            format!("{} · {}", kind.label(), format_bytes(self.data.file_size.get()))
         };
-        if self.data.flip_h.get() || self.data.flip_v.get() {
-            subtitle.push_str(" · Flipped");
+        if kind.is_image() && self.data.crop_mode.get() {
+            subtitle.push_str(" · Cropping");
         }
-        if paged && self.data.dirty.get() {
-            subtitle.push_str(" · Edited");
-        }
-        self.dims_lbl.set_text(&subtitle);
-        let dirty_prefix = if kind.is_pdf() && self.data.dirty.get() {
-            "• "
+        if kind == DocumentKind::Video {
+            // load_video_document already fills the detailed metadata line.
         } else {
-            ""
-        };
+            self.dims_lbl.set_text(&subtitle);
+        }
         let title = self
             .data
             .path
@@ -1734,7 +1959,7 @@ impl AppState {
             .and_then(|n| n.to_str())
             .unwrap_or("Viewer")
             .to_string();
-        self.filename_lbl.set_text(&format!("{dirty_prefix}{title}"));
+        self.filename_lbl.set_text(&title);
     }
 
     fn refresh_sidebar(&self) {
@@ -1747,6 +1972,17 @@ impl AppState {
         }
         let kind = self.data.kind.get();
         let st = self.clone();
+        let header_text = if kind.is_paged() {
+            "Pages"
+        } else if kind == DocumentKind::Epub {
+            "Chapters"
+        } else {
+            "Gallery"
+        };
+        let header = Label::new(Some(header_text));
+        header.set_xalign(0.0);
+        header.style_context().add_class("viewer-sidebar-head");
+        self.sidebar_list.pack_start(&header, false, false, 0);
         match kind {
             DocumentKind::Image => {
                 let gallery = self.data.gallery.borrow().clone();
@@ -1789,11 +2025,16 @@ impl AppState {
                 for page in 0..page_count.min(200) {
                     let button = Button::new();
                     button.set_relief(gtk::ReliefStyle::None);
+                    button.set_size_request(SIDEBAR_WIDTH - 24, -1);
                     button.style_context().add_class("viewer-thumb");
-                    if page == current || self.data.two_page.get() && (current % 2 == 0 || current % 2 == 1) && (page == current || page + 1 == current) {
+                    let is_active = page == current
+                        || (self.data.two_page.get()
+                            && (page == (current - current % 2) || page == (current - current % 2) + 1));
+                    if is_active {
                         button.style_context().add_class("active");
                     }
                     let column = Box::new(Orientation::Vertical, 4);
+                    column.set_halign(Align::Center);
                     if show_thumbs {
                         let thumb = {
                             let mut engine = self.engine.borrow_mut();
@@ -1806,10 +2047,14 @@ impl AppState {
                             Some(pixbuf) => gtk::Image::from_pixbuf(Some(&pixbuf)),
                             None => gtk::Image::from_icon_name(Some("x-office-document"), gtk::IconSize::LargeToolbar),
                         };
+                        image.set_pixel_size(164);
                         column.pack_start(&image, false, false, 0);
                     }
                     let label = Label::new(Some(&format!("Page {}", page + 1)));
                     label.style_context().add_class("viewer-thumb-label");
+                    if is_active {
+                        label.style_context().add_class("active");
+                    }
                     column.pack_start(&label, false, false, 0);
                     button.add(&column);
                     let st_page = st.clone();
@@ -1949,6 +2194,18 @@ fn parse_page_list(input: &str, count: usize) -> Option<Vec<usize>> {
     }
 }
 
+fn icon_button(icon_name: &str, tip: &str) -> Button {
+    let button = Button::new();
+    button.set_image(Some(&gtk::Image::from_icon_name(
+        Some(icon_name),
+        gtk::IconSize::Menu,
+    )));
+    button.set_focus_on_click(false);
+    button.set_tooltip_text(Some(tip));
+    button.style_context().add_class("viewer-icon-btn");
+    button
+}
+
 fn tool_button(label: &str, tip: &str) -> Button {
     let button = Button::with_label(label);
     button.set_focus_on_click(false);
@@ -1974,6 +2231,8 @@ impl AppState {
             self.build_image_tools();
         } else if kind.is_pdf() && !self.data.read_only.get() {
             self.build_pdf_tools();
+        } else if kind.is_text_like() || kind == DocumentKind::Epub {
+            self.build_reading_tools();
         } else if kind.is_paged() {
             let label = Label::new(Some(if self.data.read_only.get() {
                 "This document is read-only. The document engine displays it with our Rust Office/CraftLibs crates; editing tools are available for PDF only."
@@ -2161,8 +2420,115 @@ impl AppState {
         paint_buttons.pack_start(&clear_paint, false, false, 0);
         self.tools_box.pack_start(&paint_buttons, false, false, 2);
 
+        if self.data.crop_mode.get() {
+            let ratios_label = section_label("Crop ratio");
+            self.tools_box.pack_start(&ratios_label, false, false, 4);
+            let ratios = Box::new(Orientation::Horizontal, 4);
+            for (label, ratio) in [
+                ("Free", 0.0_f64),
+                ("Original", -1.0),
+                ("1:1", 1.0),
+                ("4:3", 4.0 / 3.0),
+                ("3:2", 1.5),
+                ("16:9", 16.0 / 9.0),
+                ("3:4", 0.75),
+                ("9:16", 9.0 / 16.0),
+            ] {
+                let button = tool_button(label, "Set crop ratio");
+                let st = self.clone();
+                let pixbuf_dims = st
+                    .data
+                    .pixbuf
+                    .borrow()
+                    .as_ref()
+                    .map(|pb| (f64::from(pb.width()), f64::from(pb.height())))
+                    .unwrap_or((1.0, 1.0));
+                button.connect_clicked(move |_| {
+                    let target_ratio = if ratio < 0.0 {
+                        pixbuf_dims.0 / pixbuf_dims.1.max(1.0)
+                    } else if ratio == 0.0 {
+                        0.0
+                    } else {
+                        ratio
+                    };
+                    if target_ratio > 0.0 {
+                        let image_aspect = pixbuf_dims.0 / pixbuf_dims.1.max(1.0);
+                        let (nw, nh) = if target_ratio >= image_aspect {
+                            (0.82, (0.82 * image_aspect / target_ratio).min(0.9))
+                        } else {
+                            ((0.82 * target_ratio / image_aspect).min(0.9), 0.82)
+                        };
+                        st.data.crop_rect.set((
+                            ((1.0 - nw) * 0.5) as f32,
+                            ((1.0 - nh) * 0.5) as f32,
+                            nw as f32,
+                            nh as f32,
+                        ));
+                    }
+                    st.canvas.queue_draw();
+                });
+                ratios.pack_start(&button, false, false, 0);
+            }
+            self.tools_box.pack_start(&ratios, false, false, 2);
+        }
+        let frames = self.data.gif_frames.borrow().len();
+        if frames > 1 {
+            self.tools_box
+                .pack_start(&gtk::Separator::new(Orientation::Horizontal), false, false, 8);
+            self.tools_box
+                .pack_start(&section_label("Animation"), false, false, 4);
+            let row = Box::new(Orientation::Horizontal, 4);
+            let play = tool_button(
+                if self.data.gif_playing.get() { "Pause" } else { "Play" },
+                "Toggle animated GIF playback",
+            );
+            let st = self.clone();
+            play.connect_clicked(move |_| st.toggle_gif_play());
+            let prev = tool_button("Prev", "Previous frame");
+            let st = self.clone();
+            prev.connect_clicked(move |_| {
+                st.data.gif_playing.set(false);
+                if let Some(id) = st.data.gif_timer.borrow_mut().take() {
+                    id.remove();
+                }
+                let count = st.data.gif_frames.borrow().len();
+                if count > 1 {
+                    let index = (st.data.gif_index.get() + count - 1) % count;
+                    st.data.gif_index.set(index);
+                    if let Some((frame, _)) = st.data.gif_frames.borrow().get(index).cloned() {
+                        *st.data.rendered.borrow_mut() = Some(frame);
+                    }
+                    st.canvas.queue_draw();
+                    st.refresh_tools_panel();
+                }
+            });
+            let next = tool_button("Next", "Next frame");
+            let st = self.clone();
+            next.connect_clicked(move |_| {
+                st.data.gif_playing.set(false);
+                if let Some(id) = st.data.gif_timer.borrow_mut().take() {
+                    id.remove();
+                }
+                st.gif_next_frame(false);
+                st.refresh_tools_panel();
+            });
+            let count_label = Label::new(Some(&format!(
+                "{} / {}",
+                self.data.gif_index.get() + 1,
+                frames
+            )));
+            row.pack_start(&play, false, false, 0);
+            row.pack_start(&prev, false, false, 0);
+            row.pack_start(&next, false, false, 0);
+            row.pack_start(&count_label, false, false, 4);
+            self.tools_box.pack_start(&row, false, false, 2);
+        }
         self.tools_box
             .pack_start(&gtk::Separator::new(Orientation::Horizontal), false, false, 8);
+        let export = tool_button("Export with size/quality…", "Resize, choose JPEG/WebP quality or export as PDF");
+        let st = self.clone();
+        export.connect_clicked(move |_| st.export_image_dialog());
+        self.tools_box.pack_start(&export, false, false, 2);
         let save = tool_button("Save copy…", "Save edits, crop and view transforms to a new image");
         let st = self.clone();
         save.connect_clicked(move |_| st.save_image_copy());
@@ -2171,6 +2537,49 @@ impl AppState {
         let st = self.clone();
         reset_all.connect_clicked(move |_| st.reset_image_edits());
         self.tools_box.pack_start(&reset_all, false, false, 2);
+    }
+
+    fn build_reading_tools(&self) {
+        self.tools_box
+            .pack_start(&section_label("Reading settings"), false, false, 4);
+        let hint = Label::new(Some("Adjust text size and paper colour for reading."));
+        hint.set_line_wrap(true);
+        hint.set_xalign(0.0);
+        hint.style_context().add_class("viewer-panel-hint");
+        self.tools_box.pack_start(&hint, false, false, 4);
+        let size_label = Label::new(Some(&format!("Text size: {}%", self.data.reading_scale.get())));
+        size_label.set_xalign(0.0);
+        self.tools_box.pack_start(&size_label, false, false, 4);
+        let slider = Scale::with_range(Orientation::Horizontal, 70.0, 200.0, 5.0);
+        slider.set_value(f64::from(self.data.reading_scale.get()));
+        slider.set_draw_value(false);
+        slider.set_hexpand(true);
+        let st = self.clone();
+        slider.connect_value_changed(move |scale| {
+            st.data.reading_scale.set(scale.value().round() as i32);
+            st.apply_reading_style();
+        });
+        self.tools_box.pack_start(&slider, false, false, 2);
+        let buttons = Box::new(Orientation::Horizontal, 6);
+        for (id, label) in [
+            ("system", "System"),
+            ("light", "Light"),
+            ("sepia", "Sepia"),
+            ("dark", "Dark"),
+        ] {
+            let button = tool_button(label, "Reading paper colour");
+            if self.data.reading_paper.borrow().as_str() == id {
+                button.style_context().add_class("active");
+            }
+            let st = self.clone();
+            button.connect_clicked(move |_| {
+                *st.data.reading_paper.borrow_mut() = id.to_string();
+                st.apply_reading_style();
+                st.refresh_tools_panel();
+            });
+            buttons.pack_start(&button, false, false, 0);
+        }
+        self.tools_box.pack_start(&buttons, false, false, 4);
     }
 
     fn build_pdf_tools(&self) {
@@ -3271,18 +3680,59 @@ fn draw_page_overlay(
     }
 }
 
+fn draw_soft_shadow(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64, dark: bool) {
+    let layers = 5;
+    let base = if dark { 0.10 } else { 0.055 };
+    for index in (0..layers).rev() {
+        let spread = index as f64 * 2.0;
+        let alpha = base * (1.0 - index as f64 / layers as f64);
+        set_rgba(cr, (0, 0, 0, 255), alpha);
+        rounded_rect_path(cr, x - spread, y + 2.0 - spread * 0.4, w + spread * 2.0, h + spread * 1.2, radius + spread);
+        let _ = cr.fill();
+    }
+}
+
 fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
     let dark = preferences::is_dark();
     cr.save().ok();
     rounded_rect_path(cr, 0.0, 0.0, w, h, 12.0);
     if dark {
-        cr.set_source_rgba(0.04, 0.05, 0.08, 0.34);
+        cr.set_source_rgb(17.0 / 255.0, 19.0 / 255.0, 25.0 / 255.0);
     } else {
-        cr.set_source_rgba(0.93, 0.95, 0.98, 0.28);
+        cr.set_source_rgb(242.0 / 255.0, 244.0 / 255.0, 248.0 / 255.0);
     }
     let _ = cr.fill();
     cr.restore().ok();
 
+    if data.kind.get() == DocumentKind::Video {
+        cr.save().ok();
+        rounded_rect_path(cr, 0.0, 0.0, w, h - 56.0, 0.0);
+        cr.set_source_rgb(13.0 / 255.0, 16.0 / 255.0, 23.0 / 255.0);
+        let _ = cr.fill();
+        cr.restore().ok();
+        if let Some(frame) = data.video_frame.borrow().clone() {
+            let iw = f64::from(frame.width());
+            let ih = f64::from(frame.height());
+            let avail_w = (w - 80.0).max(160.0);
+            let avail_h = (h - 56.0 - 48.0).max(120.0);
+            let scale = (avail_w / iw).min(avail_h / ih);
+            let dw = iw * scale;
+            let dh = ih * scale;
+            let x = (w - dw) * 0.5;
+            let y = (h - 56.0 - dh) * 0.5;
+            cr.save().ok();
+            rounded_rect_path(cr, x, y, dw, dh, 8.0);
+            cr.clip();
+            cr.translate(x, y);
+            cr.scale(scale, scale);
+            cr.set_source_pixbuf(&frame, 0.0, 0.0);
+            let _ = cr.paint();
+            cr.restore().ok();
+        }
+        return;
+    }
+
+    let stage_h = stage_content_height(data, h);
     if data.kind.get().is_image() {
         let Some(pixbuf) = data
             .rendered
@@ -3294,14 +3744,22 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
         };
         let iw = f64::from(pixbuf.width());
         let ih = f64::from(pixbuf.height());
-        let scale = image_scale_for(data, w, h);
         let px = data.pan_x.get();
         let py = data.pan_y.get();
         let turns = data.rotation.get().rem_euclid(4);
         let flip_x = if data.flip_h.get() { -1.0 } else { 1.0 };
         let flip_y = if data.flip_v.get() { -1.0 } else { 1.0 };
-        cr.save().ok();
-        cr.translate(w * 0.5 + px, h * 0.5 + py);
+        let scale = image_scale_for(data, w, stage_h);
+        let (cx, cy, cw, ch) = image_content_rect(data, w, if data.gallery.borrow().len() > 1 { h } else { stage_h });
+        if cw > 4.0 && ch > 4.0 {
+            draw_soft_shadow(cr, cx, cy, cw, ch, 10.0, dark);
+            cr.save().ok();
+            rounded_rect_path(cr, cx, cy, cw, ch, 10.0);
+            cr.clip();
+        } else {
+            cr.save().ok();
+        }
+        cr.translate(w * 0.5 + px, stage_h * 0.5 + py);
         cr.scale(flip_x, flip_y);
         cr.rotate(f64::from(turns) * FRAC_PI_2);
         cr.scale(scale, scale);
@@ -3326,11 +3784,38 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
             let _ = cr.fill();
             cr.rectangle(rx + rw, ry, cw - f64::from(nx + nw) * cw, rh);
             let _ = cr.fill();
+            cr.save().ok();
+            set_rgba(cr, (0, 0, 0, 255), 0.35);
+            cr.rectangle(cx, cy, cw, ch);
+            cr.clip();
+            set_rgba(cr, (255, 255, 255, 255), 0.55);
+            cr.set_line_width(0.8);
+            for step in [1.0 / 3.0, 2.0 / 3.0] {
+                cr.move_to(cx + cw * step, cy);
+                cr.line_to(cx + cw * step, cy + ch);
+                cr.move_to(cx, cy + ch * step);
+                cr.line_to(cx + cw, cy + ch * step);
+                let _ = cr.stroke();
+            }
+            cr.restore().ok();
             cr.rectangle(rx, ry, rw, rh);
-            set_rgba(cr, (0, 102, 219, 255), 0.0);
-            cr.set_source_rgba(0.0, 0.4, 0.86, 1.0);
+            set_rgba(cr, (0, 123, 255, 255), 0.0);
+            cr.set_source_rgb(0.0, 0.48, 1.0);
             cr.set_line_width(2.0);
             let _ = cr.stroke();
+            let handles = [
+                (rx, ry), (rx + rw * 0.5, ry), (rx + rw, ry),
+                (rx, ry + rh * 0.5), (rx + rw, ry + rh * 0.5),
+                (rx, ry + rh), (rx + rw * 0.5, ry + rh), (rx + rw, ry + rh),
+            ];
+            for (hx, hy) in handles {
+                cr.rectangle(hx - 4.0, hy - 4.0, 8.0, 8.0);
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgb(0.0, 0.48, 1.0);
+                cr.set_line_width(1.5);
+                let _ = cr.stroke();
+            }
         }
         let strokes = data.paint_strokes.borrow();
         let current = data.paint_current.borrow();
@@ -3376,16 +3861,14 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
         *data.page_layouts.borrow_mut() = layouts.clone();
         let images = data.page_images.borrow();
         for layout in layouts {
-            cr.save().ok();
-            set_rgba(cr, (0, 0, 0, 255), 0.12);
-            rounded_rect_path(cr, layout.x - 1.0, layout.y + 2.0, layout.w + 2.0, layout.h, 4.0);
-            let _ = cr.fill();
-            cr.restore().ok();
-            cr.rectangle(layout.x, layout.y, layout.w, layout.h);
+            draw_soft_shadow(cr, layout.x, layout.y, layout.w, layout.h, 6.0, dark);
+            rounded_rect_path(cr, layout.x, layout.y, layout.w, layout.h, 6.0);
             cr.set_source_rgb(1.0, 1.0, 1.0);
             let _ = cr.fill();
             if let Some((_, pixbuf)) = images.iter().find(|(page, _)| *page == layout.page) {
                 cr.save().ok();
+                rounded_rect_path(cr, layout.x, layout.y, layout.w, layout.h, 6.0);
+                cr.clip();
                 cr.translate(layout.x, layout.y);
                 cr.scale(
                     layout.w / f64::from(pixbuf.width()),
@@ -3395,8 +3878,8 @@ fn draw_canvas(cr: &gtk::cairo::Context, w: f64, h: f64, data: &ViewerData) {
                 let _ = cr.paint();
                 cr.restore().ok();
             }
-            cr.rectangle(layout.x, layout.y, layout.w, layout.h);
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.10);
+            rounded_rect_path(cr, layout.x, layout.y, layout.w, layout.h, 6.0);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.14);
             cr.set_line_width(0.8);
             let _ = cr.stroke();
             draw_page_overlay(cr, data, layout, true);
@@ -4212,7 +4695,7 @@ impl AppState {
             false,
         );
         if let Some(path) = paths.first() {
-            self.load_path(path.clone());
+            self.open_path_in_tab(path.clone());
         }
     }
 
@@ -4236,191 +4719,400 @@ impl AppState {
 
 fn install_css(window: &gtk::Window) {
     let build = |pref: &preferences::Preferences| -> String {
-        let accent = pref.accent.as_deref().unwrap_or("#0066DB");
+        let accent = pref.accent.as_deref().unwrap_or("#007BFF");
         if pref.dark {
             format!(
                 r#"
 .viewer-topbar {{
-    background: rgba(20, 24, 34, 0.72);
+    background-color: rgba(22, 25, 34, 0.89);
     border-bottom: 1px solid rgba(255, 255, 255, 0.09);
-    padding: 5px 12px;
 }}
-.viewer-title {{ font-size: 14px; font-weight: 600; color: #F5F7FA; }}
-.viewer-dims {{ font-size: 12px; color: #9BA4B5; }}
-.viewer-btn {{
+.viewer-tabstrip {{
+    background-color: rgba(22, 25, 34, 0.80);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    padding: 4px 12px;
+}}
+.viewer-tab {{
     background: transparent;
-    color: #F5F7FA;
+    color: #9EA6B5;
     border: none;
-    border-radius: 100px;
+    border-radius: 6px;
+    padding: 4px 10px;
+    min-height: 24px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+.viewer-tab:hover {{ background-color: rgba(255, 255, 255, 0.07); }}
+.viewer-tab.active {{ background-color: #223B61; color: #DCEBFF; }}
+.viewer-app-icon {{ font-size: 14px; color: #007BFF; padding: 0 4px; }}
+.viewer-title {{ font-size: 16px; font-weight: 600; color: #F2F4F8; }}
+.viewer-dims {{ font-size: 12px; color: #868E9B; }}
+.viewer-icon-btn {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
     min-height: 28px;
     min-width: 28px;
-    padding: 0 9px;
+    padding: 2px;
+    color: #F2F4F8;
+}}
+.viewer-icon-btn:hover {{ background-color: rgba(255, 255, 255, 0.10); }}
+.viewer-pill-group {{
+    background-color: rgba(28, 32, 43, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 999px;
+    padding: 3px 4px;
+}}
+.viewer-pill-group .viewer-btn {{
+    min-height: 26px;
+    min-width: 26px;
+    padding: 0 8px;
+    color: #F2F4F8;
+}}
+.viewer-pill-label {{ font-size: 12px; color: #9EA6B5; padding: 0 4px; }}
+.viewer-btn {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    min-height: 28px;
+    min-width: 28px;
+    padding: 0 8px;
     font-size: 13px;
     font-weight: 500;
+    color: #F2F4F8;
     box-shadow: none;
 }}
-.viewer-btn:hover {{ background: rgba(255, 255, 255, 0.12); }}
-.viewer-btn:disabled {{ opacity: 0.4; }}
-.viewer-btn.accent {{ background: {accent}; color: #FFFFFF; }}
-.viewer-pill {{
-    background: rgba(20, 24, 34, 0.82);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 100px;
-    padding: 4px 10px;
+.viewer-btn:hover {{ background-color: rgba(255, 255, 255, 0.10); }}
+.viewer-btn:disabled {{ opacity: 0.38; }}
+.viewer-btn.accent {{ background-color: {accent}; color: #FFFFFF; }}
+.viewer-btn.active {{ background-color: #223B61; color: #DCEBFF; }}
+.viewer-page-entry {{
+    min-height: 22px;
+    min-width: 34px;
+    padding: 0 4px;
+    border-radius: 999px;
+    border: none;
+    background-color: rgba(255, 255, 255, 0.12);
+    color: #F2F4F8;
 }}
 .viewer-searchbar {{
-    background: rgba(20, 24, 34, 0.88);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 100px;
-    padding: 4px 8px;
-}}
-.viewer-notice {{
-    background: rgba(23, 27, 36, 0.90);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 14px;
-    padding: 20px 24px;
-}}
-.viewer-notice-title {{ font-size: 17px; font-weight: 600; color: #F5F7FA; }}
-.viewer-notice-body {{ font-size: 13px; color: #A6B0C0; }}
-.viewer-info {{
-    background: rgba(20, 24, 34, 0.90);
+    background-color: #161922;
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 12px;
+    padding: 4px 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}}
+.viewer-notice {{
+    background-color: rgba(22, 25, 34, 0.94);
+    border-radius: 12px;
+    padding: 24px 28px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+}}
+.viewer-notice-title {{ font-size: 16px; font-weight: 600; color: #F2F4F8; }}
+.viewer-notice-body {{ font-size: 14px; color: #9EA6B5; }}
+.viewer-info {{
+    background-color: #161922;
+    border-radius: 12px;
+    padding: 14px 16px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.30);
+}}
+.viewer-info label {{ font-size: 12px; color: #F2F4F8; }}
+.viewer-tools {{
+    background-color: rgba(22, 25, 34, 0.86);
     padding: 12px 14px;
 }}
-.viewer-info label {{ font-size: 12px; color: #E2E8F0; }}
-.viewer-tools {{
-    background: rgba(20, 24, 34, 0.78);
-    border-left: 1px solid rgba(255, 255, 255, 0.10);
-    padding: 10px 12px;
-}}
-.viewer-tools label {{ color: #E2E8F0; }}
-.viewer-section-title {{ font-size: 11px; font-weight: 700; color: #9BA4B5; margin-top: 4px; }}
-.viewer-panel-hint {{ font-size: 11px; color: #8E98A8; }}
+.viewer-tools label {{ font-size: 13px; color: #F2F4F8; }}
+.viewer-section-title {{ font-size: 11px; font-weight: 600; color: #9EA6B5; margin-top: 4px; }}
+.viewer-panel-hint {{ font-size: 11px; color: #868E9B; }}
+.viewer-sidebar-head {{ font-size: 11px; font-weight: 600; color: #9EA6B5; padding: 12px 14px 6px 14px; }}
 .viewer-thumb {{
     background: transparent;
     border: 1px solid transparent;
     border-radius: 8px;
-    padding: 5px;
-    margin: 2px;
+    padding: 6px;
+    margin: 2px 4px;
 }}
-.viewer-thumb:hover {{ background: rgba(255, 255, 255, 0.08); }}
-.viewer-thumb.active {{ background: rgba(255, 255, 255, 0.12); border-color: {accent}; }}
-.viewer-thumb-label {{ font-size: 11px; color: #CBD5E1; }}
+.viewer-thumb:hover {{ background-color: rgba(255, 255, 255, 0.07); }}
+.viewer-thumb.active {{ background-color: #223B61; border-color: {accent}; }}
+.viewer-thumb-label {{ font-size: 11px; color: #9EA6B5; }}
+.viewer-thumb-label.active {{ color: #DCEBFF; font-weight: 600; }}
+.viewer-tools button {{ margin: 1px 0; }}
+.viewer-gallery-strip {{
+    background-color: #111319;
+    border-top: 1px solid rgba(255, 255, 255, 0.09);
+    padding: 8px 12px;
+}}
+.viewer-gallery-thumb {{
+    background: transparent;
+    border: 2px solid transparent;
+    border-radius: 8px;
+    padding: 2px;
+    min-height: 68px;
+    min-width: 96px;
+}}
+.viewer-gallery-thumb:hover {{ background-color: rgba(255, 255, 255, 0.08); }}
+.viewer-gallery-thumb.active {{ border-color: {accent}; background-color: #223B61; }}
+.viewer-gallery-nav {{
+    background-color: rgba(255, 255, 255, 0.08);
+    border: none;
+    border-radius: 999px;
+    min-height: 26px;
+    min-width: 26px;
+    padding: 0 6px;
+    color: #F2F4F8;
+}}
+.viewer-stage-nav {{
+    background-color: rgba(22, 25, 34, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 999px;
+    min-height: 36px;
+    min-width: 36px;
+    padding: 0;
+    font-size: 18px;
+    color: #F2F4F8;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+}}
+.viewer-stage-nav:hover {{ background-color: #1C202B; }}
+.viewer-video-dock {{
+    background-color: #0C1017;
+    border-top: 1px solid rgba(255, 255, 255, 0.09);
+    padding: 6px 14px;
+}}
+.viewer-video-dock label {{ color: #E6EDF5; font-size: 12px; }}
+.viewer-dock-btn {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    border-radius: 6px;
+    min-height: 32px;
+    min-width: 32px;
+    padding: 0 8px;
+    color: #F2F4F8;
+}}
+.viewer-dock-btn:hover {{ background-color: rgba(255, 255, 255, 0.10); }}
+.viewer-dock-btn.active {{ background-color: #007BFF; color: #FFFFFF; }}
+.viewer-video-dock scale trough {{ background-color: rgba(255, 255, 255, 0.22); min-height: 4px; border-radius: 4px; }}
+.viewer-video-dock scale highlight {{ background-color: #FFFFFF; min-height: 4px; border-radius: 4px; }}
+.viewer-video-dock scale slider {{ background-color: #FFFFFF; min-height: 12px; min-width: 12px; border-radius: 999px; }}
 .viewer-text-view {{
-    background: rgba(20, 24, 34, 0.72);
+    background-color: rgba(17, 19, 25, 0.96);
     color: #E6EDF5;
+    font-family: Fixel Display;
     font-size: 14px;
 }}
-.viewer-text-view text {{ background: rgba(20, 24, 34, 0.72); color: #E6EDF5; }}
-.viewer-text-view selection {{ background: rgba(70, 130, 220, 0.55); color: #FFFFFF; }}
+.viewer-text-view text {{ background-color: rgba(17, 19, 25, 0.96); color: #E6EDF5; }}
+.viewer-text-view selection {{ background-color: rgba(0, 123, 255, 0.40); color: #FFFFFF; }}
+.viewer-text-view.viewer-paper-sepia {{ background-color: #F2E8D5; color: #3A2E22; }}
+.viewer-text-view.viewer-paper-sepia text {{ background-color: #F2E8D5; color: #3A2E22; }}
+.viewer-text-view.viewer-paper-light {{ background-color: #FFFFFF; color: #14181F; }}
+.viewer-text-view.viewer-paper-light text {{ background-color: #FFFFFF; color: #14181F; }}
+.viewer-text-view.viewer-paper-dark {{ background-color: #111319; color: #E6EDF5; }}
+.viewer-text-view.viewer-paper-dark text {{ background-color: #111319; color: #E6EDF5; }}
 .viewer-tree-view {{
-    background: rgba(20, 24, 34, 0.80);
+    background-color: #111319;
     color: #E6EDF5;
+    font-size: 13px;
 }}
-.viewer-tree-view:selected {{ background: rgba(70, 130, 220, 0.45); color: #FFFFFF; }}
-.viewer-page-entry {{
-    min-height: 22px;
-    min-width: 30px;
-    padding: 0 4px;
-    border-radius: 8px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.08);
-    color: #F5F7FA;
-}}
+.viewer-tree-view:selected {{ background-color: rgba(0, 123, 255, 0.40); color: #FFFFFF; }}
 "#
             )
         } else {
             format!(
                 r#"
 .viewer-topbar {{
-    background: rgba(255, 255, 255, 0.72);
+    background-color: rgba(251, 251, 253, 0.86);
     border-bottom: 1px solid rgba(0, 0, 0, 0.07);
-    padding: 5px 12px;
 }}
-.viewer-title {{ font-size: 14px; font-weight: 600; color: #0F141A; }}
-.viewer-dims {{ font-size: 12px; color: #5B6472; }}
-.viewer-btn {{
+.viewer-tabstrip {{
+    background-color: rgba(251, 251, 253, 0.78);
+    border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+    padding: 4px 12px;
+}}
+.viewer-tab {{
     background: transparent;
-    color: #0F141A;
+    color: #525866;
     border: none;
-    border-radius: 100px;
+    border-radius: 6px;
+    padding: 4px 10px;
+    min-height: 24px;
+    font-size: 12px;
+    font-weight: 500;
+}}
+.viewer-tab:hover {{ background-color: rgba(0, 0, 0, 0.05); }}
+.viewer-tab.active {{ background-color: #DCEBFF; color: #0056B3; }}
+.viewer-app-icon {{ font-size: 14px; color: #007BFF; padding: 0 4px; }}
+.viewer-title {{ font-size: 16px; font-weight: 600; color: #0F141A; }}
+.viewer-dims {{ font-size: 12px; color: #868E9B; }}
+.viewer-icon-btn {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
     min-height: 28px;
     min-width: 28px;
-    padding: 0 9px;
+    padding: 2px;
+    color: #0F141A;
+}}
+.viewer-icon-btn:hover {{ background-color: rgba(0, 0, 0, 0.06); }}
+.viewer-pill-group {{
+    background-color: #FFFFFF;
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    border-radius: 999px;
+    padding: 3px 4px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}}
+.viewer-pill-group .viewer-btn {{
+    min-height: 26px;
+    min-width: 26px;
+    padding: 0 8px;
+    color: #0F141A;
+}}
+.viewer-pill-label {{ font-size: 12px; color: #525866; padding: 0 4px; }}
+.viewer-btn {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    min-height: 28px;
+    min-width: 28px;
+    padding: 0 8px;
     font-size: 13px;
     font-weight: 500;
+    color: #0F141A;
     box-shadow: none;
 }}
-.viewer-btn:hover {{ background: rgba(0, 0, 0, 0.07); }}
+.viewer-btn:hover {{ background-color: rgba(0, 0, 0, 0.06); }}
 .viewer-btn:disabled {{ opacity: 0.38; }}
-.viewer-btn.accent {{ background: {accent}; color: #FFFFFF; }}
-.viewer-pill {{
-    background: rgba(255, 255, 255, 0.86);
-    border: 1px solid rgba(0, 0, 0, 0.08);
-    border-radius: 100px;
-    padding: 4px 10px;
+.viewer-btn.accent {{ background-color: {accent}; color: #FFFFFF; }}
+.viewer-btn.active {{ background-color: #DCEBFF; color: #0056B3; }}
+.viewer-page-entry {{
+    min-height: 22px;
+    min-width: 34px;
+    padding: 0 4px;
+    border-radius: 999px;
+    border: none;
+    background-color: #EEF3FF;
+    color: #0056B3;
 }}
 .viewer-searchbar {{
-    background: rgba(255, 255, 255, 0.92);
-    border: 1px solid rgba(0, 0, 0, 0.10);
-    border-radius: 100px;
-    padding: 4px 8px;
-}}
-.viewer-notice {{
-    background: rgba(255, 255, 255, 0.92);
-    border: 1px solid rgba(0, 0, 0, 0.08);
-    border-radius: 14px;
-    padding: 20px 24px;
-}}
-.viewer-notice-title {{ font-size: 17px; font-weight: 600; color: #0F141A; }}
-.viewer-notice-body {{ font-size: 13px; color: #4B5563; }}
-.viewer-info {{
-    background: rgba(255, 255, 255, 0.92);
+    background-color: #FFFFFF;
     border: 1px solid rgba(0, 0, 0, 0.08);
     border-radius: 12px;
+    padding: 4px 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+}}
+.viewer-notice {{
+    background-color: rgba(255, 255, 255, 0.96);
+    border-radius: 12px;
+    padding: 24px 28px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.12);
+}}
+.viewer-notice-title {{ font-size: 16px; font-weight: 600; color: #0F141A; }}
+.viewer-notice-body {{ font-size: 14px; color: #525866; }}
+.viewer-info {{
+    background-color: #FFFFFF;
+    border-radius: 12px;
+    padding: 14px 16px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.12);
+}}
+.viewer-info label {{ font-size: 12px; color: #0F141A; }}
+.viewer-tools {{
+    background-color: rgba(255, 255, 255, 0.90);
     padding: 12px 14px;
 }}
-.viewer-info label {{ font-size: 12px; color: #1F2937; }}
-.viewer-tools {{
-    background: rgba(255, 255, 255, 0.76);
-    border-left: 1px solid rgba(0, 0, 0, 0.08);
-    padding: 10px 12px;
-}}
-.viewer-tools label {{ color: #1F2937; }}
-.viewer-section-title {{ font-size: 11px; font-weight: 700; color: #5B6472; margin-top: 4px; }}
-.viewer-panel-hint {{ font-size: 11px; color: #6B7280; }}
+.viewer-tools label {{ font-size: 13px; color: #0F141A; }}
+.viewer-section-title {{ font-size: 11px; font-weight: 600; color: #525866; margin-top: 4px; }}
+.viewer-panel-hint {{ font-size: 11px; color: #868E9B; }}
+.viewer-sidebar-head {{ font-size: 11px; font-weight: 600; color: #525866; padding: 12px 14px 6px 14px; }}
 .viewer-thumb {{
     background: transparent;
     border: 1px solid transparent;
     border-radius: 8px;
-    padding: 5px;
-    margin: 2px;
+    padding: 6px;
+    margin: 2px 4px;
 }}
-.viewer-thumb:hover {{ background: rgba(0, 0, 0, 0.06); }}
-.viewer-thumb.active {{ background: rgba(0, 0, 0, 0.08); border-color: {accent}; }}
-.viewer-thumb-label {{ font-size: 11px; color: #374151; }}
-.viewer-text-view {{
-    background: rgba(255, 255, 255, 0.88);
-    color: #14181F;
-    font-size: 14px;
+.viewer-thumb:hover {{ background-color: rgba(0, 0, 0, 0.05); }}
+.viewer-thumb.active {{ background-color: #EEF3FF; border-color: {accent}; }}
+.viewer-thumb-label {{ font-size: 11px; color: #525866; }}
+.viewer-thumb-label.active {{ color: #0056B3; font-weight: 600; }}
+.viewer-tools button {{ margin: 1px 0; }}
+.viewer-gallery-strip {{
+    background-color: #FBFBFD;
+    border-top: 1px solid rgba(0, 0, 0, 0.07);
+    padding: 8px 12px;
 }}
-.viewer-text-view text {{ background: rgba(255, 255, 255, 0.88); color: #14181F; }}
-.viewer-text-view selection {{ background: rgba(0, 102, 219, 0.25); color: #14181F; }}
-.viewer-tree-view {{
-    background: rgba(255, 255, 255, 0.90);
-    color: #14181F;
-}}
-.viewer-tree-view:selected {{ background: rgba(0, 102, 219, 0.20); color: #14181F; }}
-.viewer-page-entry {{
-    min-height: 22px;
-    min-width: 30px;
-    padding: 0 4px;
+.viewer-gallery-thumb {{
+    background: transparent;
+    border: 2px solid transparent;
     border-radius: 8px;
-    border: 1px solid rgba(0, 0, 0, 0.14);
-    background: rgba(255, 255, 255, 0.85);
+    padding: 2px;
+    min-height: 68px;
+    min-width: 96px;
+}}
+.viewer-gallery-thumb:hover {{ background-color: rgba(0, 0, 0, 0.05); }}
+.viewer-gallery-thumb.active {{ border-color: {accent}; background-color: #EEF3FF; }}
+.viewer-gallery-nav {{
+    background-color: #F4F6FA;
+    border: none;
+    border-radius: 999px;
+    min-height: 26px;
+    min-width: 26px;
+    padding: 0 6px;
     color: #0F141A;
 }}
+.viewer-stage-nav {{
+    background-color: rgba(255, 255, 255, 0.94);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    border-radius: 999px;
+    min-height: 36px;
+    min-width: 36px;
+    padding: 0;
+    font-size: 18px;
+    color: #0F141A;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+}}
+.viewer-stage-nav:hover {{ background-color: #FFFFFF; }}
+.viewer-video-dock {{
+    background-color: #0C1017;
+    border-top: 1px solid rgba(255, 255, 255, 0.09);
+    padding: 6px 14px;
+}}
+.viewer-video-dock label {{ color: #E6EDF5; font-size: 12px; }}
+.viewer-dock-btn {{
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    border-radius: 6px;
+    min-height: 32px;
+    min-width: 32px;
+    padding: 0 8px;
+    color: #F2F4F8;
+}}
+.viewer-dock-btn:hover {{ background-color: rgba(255, 255, 255, 0.10); }}
+.viewer-dock-btn.active {{ background-color: #007BFF; color: #FFFFFF; }}
+.viewer-video-dock scale trough {{ background-color: rgba(255, 255, 255, 0.22); min-height: 4px; border-radius: 4px; }}
+.viewer-video-dock scale highlight {{ background-color: #FFFFFF; min-height: 4px; border-radius: 4px; }}
+.viewer-video-dock scale slider {{ background-color: #FFFFFF; min-height: 12px; min-width: 12px; border-radius: 999px; }}
+.viewer-text-view {{
+    background-color: rgba(255, 255, 255, 0.94);
+    color: #14181F;
+    font-family: Fixel Display;
+    font-size: 14px;
+}}
+.viewer-text-view text {{ background-color: rgba(255, 255, 255, 0.94); color: #14181F; }}
+.viewer-text-view selection {{ background-color: rgba(0, 123, 255, 0.22); color: #14181F; }}
+.viewer-text-view.viewer-paper-sepia {{ background-color: #F2E8D5; color: #3A2E22; }}
+.viewer-text-view.viewer-paper-sepia text {{ background-color: #F2E8D5; color: #3A2E22; }}
+.viewer-text-view.viewer-paper-dark {{ background-color: #111319; color: #E6EDF5; }}
+.viewer-text-view.viewer-paper-dark text {{ background-color: #111319; color: #E6EDF5; }}
+.viewer-tree-view {{
+    background-color: #FFFFFF;
+    color: #14181F;
+    font-size: 13px;
+}}
+.viewer-tree-view:selected {{ background-color: #DCEBFF; color: #0056B3; }}
 "#
             )
         }
@@ -4440,7 +5132,7 @@ fn install_css(window: &gtk::Window) {
 }
 
 pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
-    let glass = GlassWindow::new("Viewer", 1120, 740, 12.0);
+    let glass = GlassWindow::new("Viewer", 1120, 720, 12.0);
     glass.set_tint_alpha(0.72);
     let win = glass.window().clone();
     win.set_size_request(780, 520);
@@ -4448,84 +5140,132 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
 
     let root = Box::new(Orientation::Vertical, 0);
 
-    // Floating frosted top bar
+    // ---- 48 px frosted top bar with grouped pills ----
     let top_eb = gtk::EventBox::new();
     top_eb.set_visible_window(false);
-    let topbar = Box::new(Orientation::Horizontal, 6);
+    top_eb.set_size_request(-1, 48);
+    GlassWindow::attach_drag_handle(&win, &top_eb);
+    let topbar = Overlay::new();
     style(&topbar, "viewer-topbar");
     top_eb.add(&topbar);
-    GlassWindow::attach_drag_handle(&win, &top_eb);
 
+    let left_box = Box::new(Orientation::Horizontal, 8);
+    left_box.set_halign(Align::Start);
+    left_box.set_margin_start(12);
+    left_box.set_valign(Align::Center);
+    let app_icon = Label::new(Some("▣"));
+    style(&app_icon, "viewer-app-icon");
     let title_col = Box::new(Orientation::Vertical, 0);
-    title_col.set_size_request(170, -1);
     let filename_lbl = Label::new(Some("Viewer"));
     filename_lbl.set_xalign(0.0);
     filename_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    filename_lbl.set_max_width_chars(24);
+    filename_lbl.set_max_width_chars(32);
     style(&filename_lbl, "viewer-title");
-    let dims_lbl = Label::new(Some("Open a document or image"));
+    let dims_lbl = Label::new(Some("Open a document"));
     dims_lbl.set_xalign(0.0);
     dims_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    dims_lbl.set_max_width_chars(34);
+    dims_lbl.set_max_width_chars(46);
     style(&dims_lbl, "viewer-dims");
     title_col.pack_start(&filename_lbl, false, false, 0);
     title_col.pack_start(&dims_lbl, false, false, 0);
-    topbar.pack_start(&title_col, true, true, 4);
+    let open_btn = icon_button("document-open", "Open a document or image (Ctrl+O)");
+    let sidebar_btn = icon_button("view-list", "Show or hide the page rail");
+    left_box.pack_start(&app_icon, false, false, 0);
+    left_box.pack_start(&open_btn, false, false, 0);
+    left_box.pack_start(&sidebar_btn, false, false, 0);
+    left_box.pack_start(&title_col, false, false, 0);
+    topbar.add_overlay(&left_box);
 
-    let mk_top_btn = |label: &str, tip: &str, accent: bool| {
-        let button = Button::with_label(label);
-        button.set_focus_on_click(false);
-        button.set_tooltip_text(Some(tip));
-        style(&button, "viewer-btn");
-        if accent {
-            style(&button, "accent");
-        }
-        button
-    };
-    let sidebar_btn = mk_top_btn("Sidebar", "Show or hide the page/gallery rail", false);
-    let open_btn = mk_top_btn("Open", "Open a document or image (Ctrl+O)", true);
-    let save_btn = mk_top_btn("Save copy", "Save a new copy; the source file is never changed", false);
-    let print_btn = mk_top_btn("Print", "Print the current page or image", false);
-    let edit_btn = mk_top_btn("Edit", "Show image editing tools", false);
-    let tools_btn = mk_top_btn("Tools", "Show PDF editing tools", false);
-    let find_btn = mk_top_btn("Find", "Search in this document (Ctrl+F)", false);
-    let slideshow_btn = mk_top_btn("Slideshow", "Start a slideshow of the folder images", false);
-    for button in [
-        &sidebar_btn,
-        &open_btn,
-        &save_btn,
-        &print_btn,
-        &edit_btn,
-        &tools_btn,
-        &find_btn,
-        &slideshow_btn,
-    ] {
-        topbar.pack_start(button, false, false, 0);
+    let nav_pill = Box::new(Orientation::Horizontal, 2);
+    style(&nav_pill, "viewer-pill-group");
+    let prev_btn = tool_button("‹", "Previous image, page or chapter (Left)");
+    let rot_l_btn = tool_button("↺", "Rotate left (Shift+R)");
+    let rot_r_btn = tool_button("↻", "Rotate right (R)");
+    let page_entry = Entry::new();
+    page_entry.set_width_chars(3);
+    page_entry.set_max_width_chars(4);
+    page_entry.set_has_frame(false);
+    page_entry.set_alignment(0.5);
+    page_entry.style_context().add_class("viewer-page-entry");
+    page_entry.set_tooltip_text(Some("Jump to page"));
+    let page_total = Label::new(Some("of 0"));
+    page_total.style_context().add_class("viewer-pill-label");
+    let next_btn = tool_button("›", "Next image, page or chapter (Right)");
+    let two_page_btn = tool_button("2P", "Toggle two-page book view");
+    for w in [&prev_btn, &rot_l_btn, &rot_r_btn] {
+        nav_pill.pack_start(w, false, false, 0);
     }
+    nav_pill.pack_start(&page_entry, false, false, 2);
+    nav_pill.pack_start(&page_total, false, false, 0);
+    nav_pill.pack_start(&next_btn, false, false, 0);
+    nav_pill.pack_start(&two_page_btn, false, false, 0);
+
+    let zoom_pill = Box::new(Orientation::Horizontal, 2);
+    style(&zoom_pill, "viewer-pill-group");
+    let zoom_out_btn = tool_button("−", "Zoom out (-)");
+    let zoom_lbl = tool_button("100%", "Actual size (0)");
+    let zoom_in_btn = tool_button("+", "Zoom in (+)");
+    let fit_btn = tool_button("Fit", "Fit to window or page (F)");
+    for w in [&zoom_out_btn, &zoom_lbl, &zoom_in_btn, &fit_btn] {
+        zoom_pill.pack_start(w, false, false, 0);
+    }
+    let center_box = Box::new(Orientation::Horizontal, 8);
+    center_box.set_halign(Align::Center);
+    center_box.set_valign(Align::Center);
+    center_box.pack_start(&nav_pill, false, false, 0);
+    center_box.pack_start(&zoom_pill, false, false, 0);
+    topbar.add_overlay(&center_box);
+
+    let right_box = Box::new(Orientation::Horizontal, 2);
+    right_box.set_halign(Align::End);
+    right_box.set_valign(Align::Center);
+    right_box.set_margin_end(10);
+    let edit_btn = icon_button("document-edit", "Show image editing tools");
+    let tools_btn = icon_button("document-edit", "Show document tools");
+    let find_btn = icon_button("edit-find", "Search in this document (Ctrl+F)");
+    let save_btn = icon_button("document-save", "Export or save a new copy; the source file is never changed");
+    let print_btn = icon_button("document-print", "Print the current page or image");
+    let slideshow_btn = icon_button("media-playback-start", "Start a slideshow of the folder images");
+    let info_btn = icon_button("dialog-information", "Toggle document information (I)");
+    let overflow_btn = tool_button("⋯", "More actions");
     let controls = WindowControlsPill::new(&win);
-    topbar.pack_start(controls.widget(), false, false, 0);
+    for b in [&find_btn, &tools_btn, &edit_btn, &save_btn, &slideshow_btn, &overflow_btn] {
+        right_box.pack_start(b, false, false, 0);
+    }
+    right_box.pack_start(controls.widget(), false, false, 4);
+    topbar.add_overlay(&right_box);
     root.pack_start(&top_eb, false, false, 0);
+
+    // ---- conditional 36 px tab strip ----
+    let tab_strip = Box::new(Orientation::Horizontal, 0);
+    tab_strip.set_size_request(-1, 36);
+    style(&tab_strip, "viewer-tabstrip");
+    let tab_bar = Box::new(Orientation::Horizontal, 4);
+    tab_bar.set_margin_start(12);
+    tab_bar.set_valign(Align::Center);
+    tab_strip.pack_start(&tab_bar, true, true, 0);
+    hide_initially(&tab_strip);
+    root.pack_start(&tab_strip, false, false, 0);
 
     let content = Box::new(Orientation::Horizontal, 0);
     content.set_vexpand(true);
 
-    // Left page/gallery rail
+    // ---- left rail only for structured documents ----
     let sidebar = GlassSidebar::new(SIDEBAR_WIDTH);
-    let sidebar_list = Box::new(Orientation::Vertical, 2);
-    sidebar_list.set_margin_top(6);
-    sidebar_list.set_margin_bottom(6);
-    sidebar_list.set_margin_start(4);
-    sidebar_list.set_margin_end(4);
     let sidebar_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
     sidebar_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     sidebar_scroll.set_vexpand(true);
+    let sidebar_list = Box::new(Orientation::Vertical, 2);
+    sidebar_list.set_margin_bottom(8);
+    sidebar_list.set_margin_start(4);
+    sidebar_list.set_margin_end(4);
     sidebar_scroll.add(&sidebar_list);
     sidebar.widget().pack_start(&sidebar_scroll, true, true, 0);
     let sidebar_root = sidebar.widget().clone();
     hide_initially(&sidebar_root);
     content.pack_start(&sidebar_root, false, false, 0);
 
-    // Main stage
+    // ---- central stage ----
     let overlay = Overlay::new();
     overlay.set_hexpand(true);
     overlay.set_vexpand(true);
@@ -4545,13 +5285,13 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     text_view.set_editable(false);
     text_view.set_cursor_visible(false);
     text_view.set_wrap_mode(gtk::WrapMode::WordChar);
-    text_view.set_left_margin(34);
-    text_view.set_right_margin(34);
-    text_view.set_top_margin(26);
-    text_view.set_bottom_margin(26);
+    text_view.set_left_margin(48);
+    text_view.set_right_margin(48);
+    text_view.set_top_margin(32);
+    text_view.set_bottom_margin(32);
     text_view.style_context().add_class("viewer-text-view");
     let text_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
-    text_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    text_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
     text_scroll.add(&text_view);
     hide_initially(&text_scroll);
     overlay.add_overlay(&text_scroll);
@@ -4564,15 +5304,15 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     hide_initially(&csv_scroll);
     overlay.add_overlay(&csv_scroll);
 
-    // Search bar overlay
+    // ---- floating find bar ----
     let search_bar = Box::new(Orientation::Horizontal, 6);
     search_bar.set_halign(Align::Center);
     search_bar.set_valign(Align::Start);
-    search_bar.set_margin_top(10);
+    search_bar.set_margin_top(12);
     search_bar.style_context().add_class("viewer-searchbar");
     let search_entry = Entry::new();
     search_entry.set_placeholder_text(Some("Find in document"));
-    search_entry.set_width_chars(28);
+    search_entry.set_width_chars(26);
     let search_status = Label::new(Some(""));
     let search_prev = tool_button("‹", "Previous match");
     let search_next = tool_button("›", "Next match");
@@ -4585,38 +5325,35 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     hide_initially(&search_bar);
     overlay.add_overlay(&search_bar);
 
-    // Info card
+    // ---- info card ----
     let info_card = Box::new(Orientation::Vertical, 6);
     info_card.set_halign(Align::End);
     info_card.set_valign(Align::Start);
-    info_card.set_margin_top(12);
+    info_card.set_margin_top(14);
     info_card.set_margin_end(14);
     style(&info_card, "viewer-info");
     let info_text = Label::new(Some("No document loaded."));
     info_text.set_xalign(0.0);
     info_text.set_selectable(true);
     info_text.set_line_wrap(true);
-    info_text.set_max_width_chars(46);
+    info_text.set_max_width_chars(44);
     info_text.show();
     info_card.pack_start(&info_text, false, false, 0);
     let info_actions = Box::new(Orientation::Horizontal, 4);
-    info_actions.set_halign(Align::Start);
     let info_rot_l = tool_button("↺", "Rotate left (Shift+R)");
     let info_rot_r = tool_button("↻", "Rotate right (R)");
     let info_flip_h = tool_button("⇄", "Flip horizontal (H)");
     let info_flip_v = tool_button("⇅", "Flip vertical (V)");
-    for button in [&info_rot_l, &info_rot_r, &info_flip_h, &info_flip_v] {
-        info_actions.pack_start(button, false, false, 0);
+    for b in [&info_rot_l, &info_rot_r, &info_flip_h, &info_flip_v] {
+        info_actions.pack_start(b, false, false, 0);
     }
     info_actions.show_all();
     info_card.pack_start(&info_actions, false, false, 4);
     let info_actions2 = Box::new(Orientation::Horizontal, 4);
-    info_actions2.set_halign(Align::Start);
     let info_reset = tool_button("Reset view", "Reset zoom, rotation and flips (Ctrl+0)");
     let info_copy = tool_button("Copy image", "Copy the image to the clipboard");
-    for button in [&info_reset, &info_copy] {
-        info_actions2.pack_start(button, false, false, 0);
-    }
+    info_actions2.pack_start(&info_reset, false, false, 0);
+    info_actions2.pack_start(&info_copy, false, false, 0);
     info_actions2.show_all();
     info_card.pack_start(&info_actions2, false, false, 0);
     info_card.set_no_show_all(true);
@@ -4624,7 +5361,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     info_card.set_visible(false);
     overlay.add_overlay(&info_card);
 
-    // Notice card
+    // ---- empty / error notice ----
     let notice_box = Box::new(Orientation::Vertical, 10);
     notice_box.set_halign(Align::Center);
     notice_box.set_valign(Align::Center);
@@ -4633,7 +5370,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let notice_title = Label::new(Some("No document open"));
     style(&notice_title, "viewer-notice-title");
     let notice_body = Label::new(Some(
-        "Open an image, PDF, Office document, text, CSV or EPUB.\nImages are decoded in Rust; documents render through finn-doc-engine and CraftLibs.",
+        "Open an image, PDF, Office document, text, CSV, EPUB or video.\nImages are decoded in Rust; documents render through finn-doc-engine and CraftLibs.",
     ));
     notice_body.set_line_wrap(true);
     notice_body.set_justify(gtk::Justification::Center);
@@ -4651,60 +5388,120 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     notice_box.set_visible(false);
     overlay.add_overlay(&notice_box);
 
-    // Bottom HUD pill
-    let hud = Box::new(Orientation::Horizontal, 2);
-    hud.set_halign(Align::Center);
-    hud.set_valign(Align::End);
-    hud.set_margin_bottom(16);
-    style(&hud, "viewer-pill");
-    let prev_btn = tool_button("◀", "Previous image, page or chapter (Left)");
-    let next_btn = tool_button("▶", "Next image, page or chapter (Right)");
-    let zoom_out_btn = tool_button("−", "Zoom out (-)");
-    let zoom_lbl = tool_button("100%", "Actual size (0)");
-    let zoom_in_btn = tool_button("+", "Zoom in (+)");
-    let fit_btn = tool_button("Fit", "Fit to window or page (F)");
-    let rot_l_btn = tool_button("↺", "Rotate image left (Shift+R)");
-    let rot_r_btn = tool_button("↻", "Rotate image right (R)");
-    let two_page_btn = tool_button("2P", "Toggle two-page book view");
-    let page_entry = Entry::new();
-    page_entry.set_width_chars(3);
-    page_entry.set_max_width_chars(4);
-    page_entry.set_has_frame(true);
-    page_entry.set_alignment(0.5);
-    page_entry.style_context().add_class("viewer-page-entry");
-    page_entry.set_tooltip_text(Some("Jump to page"));
-    let page_total = Label::new(Some("/ 0"));
-    let info_btn = tool_button("Info", "Toggle document information (I)");
-    for button in [
-        &prev_btn,
-        &next_btn,
-        &zoom_out_btn,
-        &zoom_lbl,
-        &zoom_in_btn,
-        &fit_btn,
-        &rot_l_btn,
-        &rot_r_btn,
-        &two_page_btn,
-    ] {
-        hud.pack_start(button, false, false, 0);
+    // ---- bottom photo gallery strip ----
+    let gallery_strip = Box::new(Orientation::Horizontal, 6);
+    gallery_strip.set_halign(Align::Fill);
+    gallery_strip.set_valign(Align::End);
+    gallery_strip.set_size_request(-1, 100);
+    style(&gallery_strip, "viewer-gallery-strip");
+    let gallery_left = Button::with_label("‹");
+    gallery_left.style_context().add_class("viewer-gallery-nav");
+    gallery_left.set_valign(Align::Center);
+    gallery_left.set_tooltip_text(Some("Scroll gallery left"));
+    let gallery_box = Box::new(Orientation::Horizontal, 8);
+    let gallery_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+    gallery_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+    gallery_scroll.set_propagate_natural_width(true);
+    gallery_scroll.set_hexpand(true);
+    gallery_scroll.add(&gallery_box);
+    let gallery_right = Button::with_label("›");
+    gallery_right.style_context().add_class("viewer-gallery-nav");
+    gallery_right.set_valign(Align::Center);
+    gallery_right.set_tooltip_text(Some("Scroll gallery right"));
+    gallery_strip.pack_start(&gallery_left, false, false, 0);
+    gallery_strip.pack_start(&gallery_scroll, true, true, 0);
+    gallery_strip.pack_start(&gallery_right, false, false, 0);
+    {
+        let adj = gallery_scroll.hadjustment();
+        gallery_left.connect_clicked(move |_| {
+            adj.set_value((adj.value() - 260.0).max(adj.lower()));
+        });
     }
-    hud.pack_start(&page_entry, false, false, 2);
-    hud.pack_start(&page_total, false, false, 2);
-    hud.pack_start(&info_btn, false, false, 0);
-    overlay.add_overlay(&hud);
+    {
+        let adj = gallery_scroll.hadjustment();
+        gallery_right.connect_clicked(move |_| {
+            adj.set_value((adj.value() + 260.0).min(adj.upper() - adj.page_size()));
+        });
+    }
+    gallery_strip.set_no_show_all(true);
+    gallery_strip.show_all();
+    gallery_strip.set_visible(false);
+    overlay.add_overlay(&gallery_strip);
+
+    // ---- on-image circular prev/next ----
+    let stage_prev_btn = Button::with_label("‹");
+    stage_prev_btn.style_context().add_class("viewer-stage-nav");
+    stage_prev_btn.set_halign(Align::Start);
+    stage_prev_btn.set_valign(Align::Center);
+    stage_prev_btn.set_margin_start(28);
+    stage_prev_btn.set_tooltip_text(Some("Previous image (Left)"));
+    let stage_next_btn = Button::with_label("›");
+    stage_next_btn.style_context().add_class("viewer-stage-nav");
+    stage_next_btn.set_halign(Align::End);
+    stage_next_btn.set_valign(Align::Center);
+    stage_next_btn.set_margin_end(28);
+    stage_next_btn.set_tooltip_text(Some("Next image (Right)"));
+    hide_initially(&stage_prev_btn);
+    hide_initially(&stage_next_btn);
+    overlay.add_overlay(&stage_prev_btn);
+    overlay.add_overlay(&stage_next_btn);
+
+    // ---- video transport dock ----
+    let video_dock = Box::new(Orientation::Horizontal, 8);
+    video_dock.set_halign(Align::Fill);
+    video_dock.set_valign(Align::End);
+    video_dock.set_size_request(-1, 56);
+    video_dock.style_context().add_class("viewer-video-dock");
+    let video_play_btn = Button::with_label("▶");
+    video_play_btn.style_context().add_class("viewer-dock-btn");
+    video_play_btn.set_tooltip_text(Some("Play or pause video (Space)"));
+    let video_back = Button::with_label("−10");
+    video_back.style_context().add_class("viewer-dock-btn");
+    video_back.set_tooltip_text(Some("Back 10 seconds"));
+    let video_fwd = Button::with_label("+10");
+    video_fwd.style_context().add_class("viewer-dock-btn");
+    video_fwd.set_tooltip_text(Some("Forward 10 seconds"));
+    let video_time_lbl = Label::new(Some("0:00 / 0:00"));
+    let video_seek = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 0.1);
+    let video_mute_btn = Button::with_label("Vol");
+    video_mute_btn.style_context().add_class("viewer-dock-btn");
+    video_mute_btn.set_tooltip_text(Some("Mute or unmute audio"));
+    let video_loop_btn = Button::with_label("Loop");
+    video_loop_btn.style_context().add_class("viewer-dock-btn");
+    video_loop_btn.set_tooltip_text(Some("Loop video"));
+    let video_full = Button::with_label("⛶");
+    video_full.style_context().add_class("viewer-dock-btn");
+    video_full.set_tooltip_text(Some("Fullscreen (F11)"));
+    video_dock.pack_start(&video_play_btn, false, false, 0);
+    video_dock.pack_start(&video_back, false, false, 0);
+    video_dock.pack_start(&video_fwd, false, false, 0);
+    video_dock.pack_start(&video_time_lbl, false, false, 4);
+    video_dock.pack_start(&video_seek, true, true, 0);
+    video_dock.pack_start(&video_mute_btn, false, false, 0);
+    video_dock.pack_start(&video_loop_btn, false, false, 0);
+    video_dock.pack_start(&video_full, false, false, 0);
+    video_dock.set_no_show_all(true);
+    video_dock.show_all();
+    video_dock.set_visible(false);
+    overlay.add_overlay(&video_dock);
+
+    // hidden legacy HUD container (controls now live in the top bar)
+    let hud_empty = Box::new(Orientation::Horizontal, 0);
+    hud_empty.set_no_show_all(true);
+    hud_empty.set_visible(false);
+
     content.pack_start(&overlay, true, true, 0);
 
-    // Right tools panel
+    // ---- docked right tools / inspector panel ----
     let tools_scroll = ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
     tools_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     tools_scroll.set_width_request(TOOLS_WIDTH);
-    let tools_box = Box::new(Orientation::Vertical, 5);
+    let tools_box = Box::new(Orientation::Vertical, 6);
     tools_box.style_context().add_class("viewer-tools");
-    tools_box.set_margin_start(2);
-    tools_box.set_margin_end(2);
     tools_scroll.add(&tools_box);
     hide_initially(&tools_scroll);
     content.pack_start(&tools_scroll, false, false, 0);
+
     root.pack_start(&content, true, true, 0);
     glass.set_child(&root);
 
@@ -4719,6 +5516,8 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         }
     })
     .with_epsilon(0.0005);
+
+    let overflow_menu = gtk::Menu::new();
 
     let state = AppState {
         window: win.clone(),
@@ -4754,7 +5553,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         info_btn,
         zoom_out_btn,
         zoom_in_btn,
-        hud,
+        hud: hud_empty,
         slideshow_btn,
         open_btn,
         save_btn,
@@ -4777,10 +5576,29 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         search_prev: search_prev.clone(),
         search_next: search_next.clone(),
         search_close: search_close.clone(),
+        tab_strip,
+        tab_bar,
+        gallery_strip,
+        gallery_box,
+        gallery_scroll,
+        stage_prev_btn,
+        stage_next_btn,
+        video_dock,
+        video_play_btn: video_play_btn.clone(),
+        video_time_lbl: video_time_lbl.clone(),
+        video_seek: video_seek.clone(),
+        video_mute_btn: video_mute_btn.clone(),
+        video_loop_btn: video_loop_btn.clone(),
+        overflow_btn: overflow_btn.clone(),
+        overflow_menu: overflow_menu.clone(),
+        nav_pill,
+        zoom_pill,
+        left_title_box: title_col,
     };
     state.update_nav_controls();
+    state.apply_reading_style();
 
-    // Canvas draw and pointer events
+    // Canvas draw + pointer handlers
     let data_draw = data.clone();
     canvas.connect_draw(move |area, cr| {
         let w = f64::from(area.allocated_width());
@@ -4788,7 +5606,6 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         draw_canvas(cr, w, h, &data_draw);
         glib::Propagation::Proceed
     });
-
     let st = state.clone();
     canvas.connect_scroll_event(move |_, event| {
         let factor: f64 = match event.direction() {
@@ -4796,13 +5613,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
             gdk::ScrollDirection::Down => 1.0 / 1.15,
             gdk::ScrollDirection::Smooth => {
                 let (_, dy) = event.delta();
-                if dy < 0.0 {
-                    1.12
-                } else if dy > 0.0 {
-                    1.0 / 1.12
-                } else {
-                    1.0
-                }
+                if dy < 0.0 { 1.12 } else if dy > 0.0 { 1.0 / 1.12 } else { 1.0 }
             }
             _ => 1.0,
         };
@@ -4811,7 +5622,6 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         }
         glib::Propagation::Stop
     });
-
     let st = state.clone();
     canvas.connect_button_press_event(move |_, event| {
         if event.button() != 1 {
@@ -4820,25 +5630,19 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         let (x, y) = event.position();
         if event.event_type() == gdk::EventType::DoubleButtonPress {
             if st.data.kind.get().is_image() && st.data.pixbuf.borrow().is_some() {
-                if st.data.auto_fit.get() {
-                    st.actual_size();
-                } else {
-                    st.fit_current();
-                }
+                if st.data.auto_fit.get() { st.actual_size(); } else { st.fit_current(); }
                 return glib::Propagation::Stop;
             }
         }
         st.canvas_handle_press(x, y);
         glib::Propagation::Stop
     });
-
     let st = state.clone();
     canvas.connect_motion_notify_event(move |_, event| {
         let (x, y) = event.position();
         st.canvas_handle_motion(x, y);
         glib::Propagation::Proceed
     });
-
     let st = state.clone();
     canvas.connect_button_release_event(move |_, event| {
         if event.button() == 1 {
@@ -4847,11 +5651,8 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         }
         glib::Propagation::Proceed
     });
-
     let st = state.clone();
-    canvas.connect_size_allocate(move |_, _| {
-        st.schedule_layout_refresh();
-    });
+    canvas.connect_size_allocate(move |_, _| st.schedule_layout_refresh());
 
     // Top bar actions
     let st = state.clone();
@@ -4860,10 +5661,11 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     state.notice_open.connect_clicked(move |_| st.open_dialog());
     let st = state.clone();
     state.save_btn.connect_clicked(move |_| {
-        if st.data.kind.get().is_image() {
-            st.save_image_copy();
-        } else if st.data.kind.get().is_pdf() {
-            st.save_pdf_copy();
+        match st.data.kind.get() {
+            DocumentKind::Image => st.export_image_dialog(),
+            DocumentKind::Video => st.save_video_frame(),
+            _ if st.data.kind.get().is_pdf() => st.save_pdf_copy(),
+            _ => {}
         }
     });
     let st = state.clone();
@@ -4877,7 +5679,11 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         if !st.data.tools_visible.get() {
             st.data.tools_visible.set(true);
             reveal(&st.tools_scroll);
-            st.tools_btn.set_label("Hide tools");
+        } else {
+            st.data.tools_visible.set(false);
+            st.tools_scroll.set_visible(false);
+            st.update_nav_controls();
+            return;
         }
         st.refresh_tools_panel();
     });
@@ -4886,11 +5692,15 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let st = state.clone();
     state.slideshow_btn.connect_clicked(move |_| st.toggle_slideshow());
 
-    // HUD actions
+    // Pill / navigation controls
     let st = state.clone();
     state.prev_btn.connect_clicked(move |_| st.step_gallery(-1));
     let st = state.clone();
     state.next_btn.connect_clicked(move |_| st.step_gallery(1));
+    let st = state.clone();
+    state.stage_prev_btn.connect_clicked(move |_| st.step_gallery(-1));
+    let st = state.clone();
+    state.stage_next_btn.connect_clicked(move |_| st.step_gallery(1));
     let st = state.clone();
     state.zoom_out_btn.connect_clicked(move |_| st.zoom_out());
     let st = state.clone();
@@ -4916,7 +5726,6 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     });
     let st = state.clone();
     state.info_btn.connect_clicked(move |_| {
-        st.update_info_card();
         let show = !st.info_card.is_visible();
         if show {
             reveal(&st.info_card);
@@ -4926,7 +5735,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
         }
     });
 
-    // Info card quick actions
+    // Info card actions
     let st = state.clone();
     state.info_rot_l.connect_clicked(move |_| st.rotate(-1));
     let st = state.clone();
@@ -4940,7 +5749,7 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let st = state.clone();
     state.info_copy.connect_clicked(move |_| st.copy_image());
 
-    // Search bar actions
+    // Search bar
     let st = state.clone();
     state.search_entry.connect_activate(move |_| st.run_search());
     let st = state.clone();
@@ -4950,14 +5759,183 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     let st = state.clone();
     state.search_next.connect_clicked(move |_| st.step_search(1));
 
+    // Video transport
+    {
+        let st = state.clone();
+        video_play_btn.connect_clicked(move |_| {
+            if let Some(player) = st.data.video_player.borrow().clone() {
+                player.toggle();
+                st.video_play_btn.set_label(if player.is_playing() { "❚❚" } else { "▶" });
+            }
+        });
+        let st = state.clone();
+        video_back.connect_clicked(move |_| {
+            if let Some(player) = st.data.video_player.borrow().clone() {
+                player.seek((player.current_time() - 10.0).max(0.0));
+            }
+        });
+        let st = state.clone();
+        video_fwd.connect_clicked(move |_| {
+            if let Some(player) = st.data.video_player.borrow().clone() {
+                let target = (player.current_time() + 10.0).min(player.duration());
+                player.seek(target);
+            }
+        });
+        let st = state.clone();
+        video_mute_btn.connect_clicked(move |_| {
+            if let Some(player) = st.data.video_player.borrow().clone() {
+                let muted = !player.muted.get();
+                player.muted.set(muted);
+                st.video_mute_btn.set_label(if muted { "Mute" } else { "Vol" });
+                st.video_mute_btn.set_tooltip_text(Some(if muted { "Unmute audio" } else { "Mute audio" }));
+            }
+        });
+        let st = state.clone();
+        video_loop_btn.connect_clicked(move |_| {
+            if let Some(player) = st.data.video_player.borrow().clone() {
+                let loop_enabled = !player.loop_enabled().get();
+                player.loop_enabled().set(loop_enabled);
+                st.video_loop_btn.style_context().remove_class("active");
+                if loop_enabled {
+                    st.video_loop_btn.style_context().add_class("active");
+                }
+            }
+        });
+        let st = state.clone();
+        video_full.connect_clicked(move |_| st.toggle_fullscreen());
+        let st = state.clone();
+        video_seek.connect_button_press_event(move |_, _| {
+            st.data.video_seeking.set(true);
+            glib::Propagation::Proceed
+        });
+        let st = state.clone();
+        video_seek.connect_button_release_event(move |scale, _| {
+            if let Some(player) = st.data.video_player.borrow().clone() {
+                let value = scale.value();
+                player.seek(value);
+            }
+            st.data.video_seeking.set(false);
+            glib::Propagation::Proceed
+        });
+        let st = state.clone();
+        state.video_seek.connect_value_changed(move |scale| {
+            if st.data.video_seeking.get() {
+                return;
+            }
+            if let Some(player) = st.data.video_player.borrow().clone() {
+                let current = player.current_time();
+                if (scale.value() - current).abs() > 1.2 && scale.value() > 0.0 {
+                    st.data.video_seeking.set(true);
+                    st.data.video_seeking.set(false);
+                }
+            }
+        });
+    }
+
+    // Overflow menu
+    {
+        let menu = overflow_menu.clone();
+        let add_item = |label: &str, action: &'static str, st: AppState| {
+            let item = gtk::MenuItem::with_label(label);
+            item.connect_activate(move |_| match action {
+                "open" => st.open_dialog(),
+                "newtab" => st.open_dialog(),
+                "closetab" => st.close_tab(st.data.active_tab.get()),
+                "save" => match st.data.kind.get() {
+                    DocumentKind::Image => st.export_image_dialog(),
+                    DocumentKind::Video => st.save_video_frame(),
+                    _ => st.save_pdf_copy(),
+                },
+                "print" => st.print_current(),
+                "find" => st.open_search(),
+                "sidebar" => st.toggle_sidebar(),
+                "tools" => st.toggle_tools(),
+                "edit" => {
+                    if !st.data.tools_visible.get() {
+                        st.data.tools_visible.set(true);
+                        reveal(&st.tools_scroll);
+                        st.refresh_tools_panel();
+                    }
+                }
+                "info" => {
+                    reveal(&st.info_card);
+                    st.update_info_card();
+                }
+                "undo" => st.pdf_undo(),
+                "redo" => st.pdf_redo(),
+                "fullscreen" => st.toggle_fullscreen(),
+                "slideshow" => st.toggle_slideshow(),
+                "fit" => st.fit_current(),
+                "actual" => st.actual_size(),
+                "about" => show_message(
+                    &st.window,
+                    "Viewer",
+                    "FinnOS Viewer (Rust) 0.1.0\nPDF/Office via finn-doc-engine and CraftLibs; images/text/CSV/EPUB native in Rust.",
+                    MessageType::Info,
+                ),
+                _ => {}
+            });
+            item.show();
+            menu.append(&item);
+        };
+        add_item("Open…", "open", state.clone());
+        add_item("Close tab", "closetab", state.clone());
+        let sep = gtk::SeparatorMenuItem::new();
+        sep.show();
+        menu.append(&sep);
+        add_item("Search…", "find", state.clone());
+        add_item("Tools", "tools", state.clone());
+        add_item("Image editing", "edit", state.clone());
+        add_item("Save copy / Export…", "save", state.clone());
+        add_item("Print…", "print", state.clone());
+        add_item("Slideshow", "slideshow", state.clone());
+        add_item("Undo", "undo", state.clone());
+        add_item("Redo", "redo", state.clone());
+        let sep2 = gtk::SeparatorMenuItem::new();
+        sep2.show();
+        menu.append(&sep2);
+        add_item("Fit", "fit", state.clone());
+        add_item("Actual size", "actual", state.clone());
+        add_item("Fullscreen", "fullscreen", state.clone());
+        add_item("Information", "info", state.clone());
+        add_item("About Viewer", "about", state.clone());
+        menu.show_all();
+        let ui_menu = overflow_menu.clone();
+        state.overflow_btn.connect_clicked(move |button| {
+            ui_menu.popup_at_widget(button, gdk::Gravity::SouthEast, gdk::Gravity::NorthEast, None);
+        });
+    }
+
     // Keyboard shortcuts
     let st = state.clone();
     win.connect_key_press_event(move |_, event| {
         let ctrl = event.state().contains(gdk::ModifierType::CONTROL_MASK);
         let shift = event.state().contains(gdk::ModifierType::SHIFT_MASK);
         let key = event.keyval();
-        if ctrl && matches!(key, gdk::keys::constants::o | gdk::keys::constants::O) {
+        if ctrl && matches!(key, gdk::keys::constants::o | gdk::keys::constants::O)
+            || ctrl && matches!(key, gdk::keys::constants::t | gdk::keys::constants::T)
+        {
             st.open_dialog();
+            return glib::Propagation::Stop;
+        }
+        if ctrl && matches!(key, gdk::keys::constants::w | gdk::keys::constants::W) {
+            st.close_tab(st.data.active_tab.get());
+            return glib::Propagation::Stop;
+        }
+        if ctrl && matches!(key, gdk::keys::constants::Tab) {
+            let count = st.data.tabs.borrow().len();
+            if count > 1 {
+                let next = if shift {
+                    (st.data.active_tab.get() + count - 1) % count
+                } else {
+                    (st.data.active_tab.get() + 1) % count
+                };
+                st.activate_tab(next);
+            }
+            return glib::Propagation::Stop;
+        }
+        if ctrl && matches!(key, gdk::keys::constants::p | gdk::keys::constants::P) {
+            st.print_current();
             return glib::Propagation::Stop;
         }
         if ctrl && matches!(key, gdk::keys::constants::f | gdk::keys::constants::F) {
@@ -4965,19 +5943,12 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
             return glib::Propagation::Stop;
         }
         if ctrl && matches!(key, gdk::keys::constants::c | gdk::keys::constants::C) {
-            if st.data.kind.get().is_paged() {
-                st.copy_selection();
-            } else if st.data.kind.get().is_image() {
-                st.copy_image();
-            }
+            if st.data.kind.get().is_paged() { st.copy_selection(); }
+            else if st.data.kind.get().is_image() { st.copy_image(); }
             return glib::Propagation::Stop;
         }
         if ctrl && matches!(key, gdk::keys::constants::z | gdk::keys::constants::Z) {
-            if shift {
-                st.pdf_redo();
-            } else {
-                st.pdf_undo();
-            }
+            if shift { st.pdf_redo(); } else { st.pdf_undo(); }
             return glib::Propagation::Stop;
         }
         if ctrl && matches!(key, gdk::keys::constants::y | gdk::keys::constants::Y) {
@@ -4997,67 +5968,32 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
             return glib::Propagation::Stop;
         }
         match key {
-            gdk::keys::constants::Left => {
-                st.step_gallery(-1);
-                glib::Propagation::Stop
-            }
-            gdk::keys::constants::Right => {
-                st.step_gallery(1);
-                glib::Propagation::Stop
-            }
+            gdk::keys::constants::Left => { st.step_gallery(-1); glib::Propagation::Stop }
+            gdk::keys::constants::Right => { st.step_gallery(1); glib::Propagation::Stop }
             gdk::keys::constants::Page_Down => {
-                if st.data.kind.get().is_paged() {
-                    st.step_page(1);
-                } else {
-                    st.step_gallery(1);
-                }
+                if st.data.kind.get().is_paged() { st.step_page(1); } else { st.step_gallery(1); }
                 glib::Propagation::Stop
             }
             gdk::keys::constants::Page_Up => {
-                if st.data.kind.get().is_paged() {
-                    st.step_page(-1);
-                } else {
-                    st.step_gallery(-1);
-                }
+                if st.data.kind.get().is_paged() { st.step_page(-1); } else { st.step_gallery(-1); }
                 glib::Propagation::Stop
             }
             gdk::keys::constants::plus | gdk::keys::constants::equal | gdk::keys::constants::KP_Add => {
-                st.zoom_in();
-                glib::Propagation::Stop
+                st.zoom_in(); glib::Propagation::Stop
             }
             gdk::keys::constants::minus | gdk::keys::constants::KP_Subtract => {
-                st.zoom_out();
-                glib::Propagation::Stop
+                st.zoom_out(); glib::Propagation::Stop
             }
-            gdk::keys::constants::_0 | gdk::keys::constants::KP_0 => {
-                st.actual_size();
-                glib::Propagation::Stop
-            }
-            gdk::keys::constants::f | gdk::keys::constants::F => {
-                st.fit_current();
-                glib::Propagation::Stop
-            }
+            gdk::keys::constants::_0 | gdk::keys::constants::KP_0 => { st.actual_size(); glib::Propagation::Stop }
+            gdk::keys::constants::f | gdk::keys::constants::F => { st.fit_current(); glib::Propagation::Stop }
             gdk::keys::constants::r | gdk::keys::constants::R => {
-                st.rotate(if shift { -1 } else { 1 });
-                glib::Propagation::Stop
+                st.rotate(if shift { -1 } else { 1 }); glib::Propagation::Stop
             }
-            gdk::keys::constants::h | gdk::keys::constants::H => {
-                st.toggle_flip(true);
-                glib::Propagation::Stop
-            }
-            gdk::keys::constants::v | gdk::keys::constants::V => {
-                st.toggle_flip(false);
-                glib::Propagation::Stop
-            }
+            gdk::keys::constants::h | gdk::keys::constants::H => { st.toggle_flip(true); glib::Propagation::Stop }
+            gdk::keys::constants::v | gdk::keys::constants::V => { st.toggle_flip(false); glib::Propagation::Stop }
             gdk::keys::constants::i | gdk::keys::constants::I => {
-                st.update_info_card();
                 let show = !st.info_card.is_visible();
-                if show {
-                    reveal(&st.info_card);
-                    st.update_info_card();
-                } else {
-                    st.info_card.set_visible(false);
-                }
+                if show { reveal(&st.info_card); st.update_info_card(); } else { st.info_card.set_visible(false); }
                 glib::Propagation::Stop
             }
             gdk::keys::constants::space => {
@@ -5065,27 +6001,26 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
                     st.toggle_slideshow_pause();
                     return glib::Propagation::Stop;
                 }
+                if st.data.kind.get() == DocumentKind::Video {
+                    if let Some(player) = st.data.video_player.borrow().clone() {
+                        player.toggle();
+                        st.video_play_btn.set_label(if player.is_playing() { "❚❚" } else { "▶" });
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if !st.data.gif_frames.borrow().is_empty() {
+                    st.toggle_gif_play();
+                    return glib::Propagation::Stop;
+                }
                 glib::Propagation::Proceed
             }
             gdk::keys::constants::Escape => {
-                if st.data.slideshow_active.get() {
-                    st.stop_slideshow();
-                    return glib::Propagation::Stop;
-                }
-                if st.data.search_open.get() {
-                    st.close_search();
-                    return glib::Propagation::Stop;
-                }
-                if st.info_card.is_visible() {
-                    st.info_card.set_visible(false);
-                    return glib::Propagation::Stop;
-                }
+                if st.data.slideshow_active.get() { st.stop_slideshow(); return glib::Propagation::Stop; }
+                if st.data.search_open.get() { st.close_search(); return glib::Propagation::Stop; }
+                if st.info_card.is_visible() { st.info_card.set_visible(false); return glib::Propagation::Stop; }
                 glib::Propagation::Proceed
             }
-            gdk::keys::constants::F11 => {
-                st.toggle_fullscreen();
-                glib::Propagation::Stop
-            }
+            gdk::keys::constants::F11 => { st.toggle_fullscreen(); glib::Propagation::Stop }
             _ => glib::Propagation::Proceed,
         }
     });
@@ -5096,18 +6031,475 @@ pub fn build_ui(initial: Option<PathBuf>) -> GlassWindow {
     win.connect_drag_data_received(move |_, _, _, _, data, _, _| {
         if let Some(uri) = data.uris().first() {
             if let Ok((path, _)) = glib::filename_from_uri(uri) {
-                st.load_path(path);
+                st.open_path_in_tab(path);
             }
         }
     });
 
     preferences::repaint_on_change(&canvas);
+    preferences::repaint_on_change(&root);
 
     if let Some(path) = initial {
         let st = state.clone();
-        glib::idle_add_local_once(move || st.load_path(path));
+        glib::idle_add_local_once(move || {
+            st.data.tab_syncing.set(false);
+            st.open_path_in_tab(path);
+        });
+    } else {
+        let st = state.clone();
+        glib::idle_add_local_once(move || st.restore_session());
     }
 
     glass
 }
 
+impl AppState {
+    fn stop_gif_animation(&self) {
+        if let Some(id) = self.data.gif_timer.borrow_mut().take() {
+            id.remove();
+        }
+        self.data.gif_frames.borrow_mut().clear();
+        self.data.gif_index.set(0);
+        self.data.gif_playing.set(true);
+    }
+
+    fn start_gif_animation(&self) {
+        let delay = self
+            .data
+            .gif_frames
+            .borrow()
+            .get(self.data.gif_index.get())
+            .map(|(_, delay)| *delay)
+            .unwrap_or(100);
+        if !self.data.gif_playing.get() {
+            return;
+        }
+        let st = self.clone();
+        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(u64::from(delay.max(20))), move || {
+            st.gif_next_frame(true);
+        });
+        if let Some(previous) = self.data.gif_timer.borrow_mut().replace(id) {
+            previous.remove();
+        }
+    }
+
+    fn gif_next_frame(&self, schedule: bool) {
+        let count = self.data.gif_frames.borrow().len();
+        if count == 0 {
+            return;
+        }
+        let index = (self.data.gif_index.get() + 1) % count;
+        self.data.gif_index.set(index);
+        if self.data.edit.borrow().is_identity() && self.data.paint_strokes.borrow().is_empty() {
+            if let Some((frame, _)) = self.data.gif_frames.borrow().get(index).cloned() {
+                *self.data.rendered.borrow_mut() = Some(frame);
+            }
+        }
+        self.canvas.queue_draw();
+        self.update_nav_controls();
+        if schedule {
+            self.start_gif_animation();
+        }
+    }
+
+    fn toggle_gif_play(&self) {
+        if self.data.gif_frames.borrow().is_empty() {
+            return;
+        }
+        let playing = !self.data.gif_playing.get();
+        self.data.gif_playing.set(playing);
+        if playing {
+            self.start_gif_animation();
+        } else if let Some(id) = self.data.gif_timer.borrow_mut().take() {
+            id.remove();
+        }
+        self.refresh_tools_panel();
+    }
+
+    fn stop_video(&self) {
+        if let Some(id) = self.data.video_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(player) = self.data.video_player.borrow_mut().take() {
+            player.pause();
+        }
+        *self.data.video_frame.borrow_mut() = None;
+    }
+
+    fn load_video_document(&self, path: &Path) {
+        self.stop_video();
+        match VideoPlayer::open(path) {
+            Ok(player) => {
+                let player = Rc::new(player);
+                *self.data.video_player.borrow_mut() = Some(player.clone());
+                self.video_seek.set_range(0.0, player.duration().max(1.0));
+                self.video_seek.set_value(0.0);
+                player.play();
+                self.canvas.set_visible(true);
+                reveal(&self.video_dock);
+                self.sidebar_root.set_visible(false);
+                self.tools_scroll.set_visible(false);
+                let st = self.clone();
+                let id = glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
+                    let Some(player) = st.data.video_player.borrow().clone() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    if let Some(frame) = player.peek_frame() {
+                        *st.data.video_frame.borrow_mut() = Some(frame);
+                        st.canvas.queue_draw();
+                    }
+                    let time = player.current_time();
+                    if !st.data.video_seeking.get() {
+                        st.video_seek.set_value(time);
+                    }
+                    st.video_time_lbl.set_text(&format!(
+                        "{} / {}",
+                        VideoPlayer::format_time(time),
+                        VideoPlayer::format_time(player.duration())
+                    ));
+                    let playing = player.is_playing();
+                    st.video_play_btn.set_label(if playing { "❚❚" } else { "▶" });
+                    if !playing && player.duration() > 0.0 && time >= player.duration() - 0.15 && player.loop_enabled().get() {
+                        player.restart_at(0.0);
+                        player.play();
+                    }
+                    glib::ControlFlow::Continue
+                });
+                if let Some(previous) = self.data.video_timer.borrow_mut().replace(id) {
+                    previous.remove();
+                }
+                self.dims_lbl.set_text(&format!(
+                    "{} · {} · {} · {}",
+                    player.format_name(),
+                    player.resolution_text(),
+                    VideoPlayer::format_time(player.duration()),
+                    format_bytes(self.data.file_size.get())
+                ));
+                if self.data.gif_frames.borrow().is_empty() {
+                    self.hide_notice();
+                }
+                self.update_info_card();
+                self.update_nav_controls();
+            }
+            Err(error) => self.show_notice("Cannot play this video", &error),
+        }
+    }
+
+    fn save_video_frame(&self) {
+        let Some(frame) = self.data.video_frame.borrow().clone() else {
+            show_message(&self.window, "Save frame", "No video frame is available yet.", MessageType::Info);
+            return;
+        };
+        let suggestion = file_stem_suggestion(&self.data.path.borrow(), "-frame", "png");
+        let Some(target) = choose_save_file(&self.window, "Save video frame", &suggestion, &["png", "jpg", "jpeg", "webp"]) else {
+            return;
+        };
+        if let Some(rgba) = image_edit::pixbuf_to_rgba(&frame) {
+            match image_edit::save_image_copy(&rgba, &target) {
+                Ok(()) => show_message(&self.window, "Frame saved", &format!("Saved the frame to {}", target.display()), MessageType::Info),
+                Err(error) => show_message(&self.window, "Save frame failed", &error, MessageType::Error),
+            }
+        }
+    }
+
+    fn apply_reading_style(&self) {
+        let scale = self.data.reading_scale.get().clamp(70, 200);
+        let paper = self.data.reading_paper.borrow().clone();
+        let size = (14.0 * f64::from(scale) / 100.0).round().max(9.0);
+        let buffer = self.text_view.buffer().expect("text view buffer");
+        let table = buffer.tag_table().expect("tag table");
+        if let Some(old) = table.lookup("finn-size") {
+            table.remove(&old);
+        }
+        let tag = gtk::TextTag::new(Some("finn-size"));
+        tag.set_size_points(size);
+        table.add(&tag);
+        let start = buffer.start_iter();
+        let end = buffer.end_iter();
+        buffer.apply_tag(&tag, &start, &end);
+        let ctx = self.text_view.style_context();
+        for class in ["viewer-paper-system", "viewer-paper-light", "viewer-paper-sepia", "viewer-paper-dark"] {
+            ctx.remove_class(class);
+        }
+        ctx.add_class(&format!("viewer-paper-{paper}"));
+    }
+
+    fn session_file() -> PathBuf {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("finn").join("viewer-session")
+    }
+
+    fn save_session(&self) {
+        let tabs = self.data.tabs.borrow();
+        let path = Self::session_file();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut text = format!("{}\n", self.data.active_tab.get());
+        for tab in tabs.iter() {
+            text.push_str(&tab.to_string_lossy());
+            text.push('\n');
+        }
+        let _ = fs::write(path, text);
+    }
+
+    fn restore_session(&self) {
+        let Ok(text) = fs::read_to_string(Self::session_file()) else {
+            return;
+        };
+        let mut lines = text.lines();
+        let active: usize = lines.next().and_then(|line| line.trim().parse().ok()).unwrap_or(0);
+        let paths: Vec<PathBuf> = lines
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        *self.data.tabs.borrow_mut() = paths.clone();
+        let active = active.min(paths.len() - 1);
+        self.data.active_tab.set(active);
+        self.rebuild_tab_strip();
+        self.load_path(paths[active].clone());
+        self.refresh_sidebar();
+        self.refresh_tools_panel();
+        self.update_nav_controls();
+    }
+
+    fn rebuild_tab_strip(&self) {
+        for child in self.tab_bar.children() {
+            self.tab_bar.remove(&child);
+        }
+        let tabs = self.data.tabs.borrow().clone();
+        let active = self.data.active_tab.get();
+        let show = tabs.len() > 1;
+        if show {
+            reveal(&self.tab_strip);
+        } else {
+            self.tab_strip.set_visible(false);
+        }
+        if !show {
+            return;
+        }
+        for (index, path) in tabs.iter().enumerate() {
+            let row = Box::new(Orientation::Horizontal, 4);
+            let title = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Document")
+                .to_string();
+            let label = if index == active && self.data.dirty.get() {
+                format!("• {title}")
+            } else {
+                title
+            };
+            let button = Button::with_label(&label);
+            button.set_relief(gtk::ReliefStyle::None);
+            button.set_tooltip_text(Some(&path.to_string_lossy()));
+            button.style_context().add_class("viewer-tab");
+            if index == active {
+                button.style_context().add_class("active");
+            }
+            let st = self.clone();
+            button.connect_clicked(move |_| st.activate_tab(index));
+            let close = tool_button("×", "Close tab");
+            let st_close = self.clone();
+            close.connect_clicked(move |_| st_close.close_tab(index));
+            row.pack_start(&button, true, true, 0);
+            row.pack_start(&close, false, false, 0);
+            row.show_all();
+            self.tab_bar.pack_start(&row, false, false, 0);
+        }
+        self.tab_bar.show_all();
+    }
+
+    fn dirty_confirm_discard(&self, action: &str) -> bool {
+        if !(self.data.kind.get().is_pdf() && self.data.dirty.get()) {
+            return true;
+        }
+        let dialog = MessageDialog::new(
+            Some(&self.window),
+            gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+            MessageType::Question,
+            gtk::ButtonsType::None,
+            &format!("This PDF working copy has unsaved changes. Discard them before {action}?"),
+        );
+        dialog.set_title("Unsaved changes");
+        dialog.add_button("Cancel", ResponseType::Cancel);
+        dialog.add_button("Discard changes", ResponseType::Accept);
+        let accepted = dialog.run() == ResponseType::Accept;
+        dialog.close();
+        accepted
+    }
+
+    fn open_path_in_tab(&self, path: PathBuf) {
+        if !self.dirty_confirm_discard("opening another document") {
+            return;
+        }
+        if self.data.tab_syncing.get() {
+            self.load_path(path);
+            return;
+        }
+        let existing = self.data.tabs.borrow().iter().position(|tab| tab == &path);
+        let index = if let Some(index) = existing {
+            index
+        } else {
+            let mut tabs = self.data.tabs.borrow_mut();
+            tabs.push(path.clone());
+            tabs.len() - 1
+        };
+        self.data.active_tab.set(index);
+        self.data.tab_syncing.set(true);
+        self.load_path(path);
+        self.data.tab_syncing.set(false);
+        self.rebuild_tab_strip();
+        self.save_session();
+    }
+
+    fn activate_tab(&self, index: usize) {
+        if index == self.data.active_tab.get() {
+            return;
+        }
+        let Some(path) = self.data.tabs.borrow().get(index).cloned() else {
+            return;
+        };
+        if !self.dirty_confirm_discard("switching tabs") {
+            return;
+        }
+        self.data.active_tab.set(index);
+        self.data.tab_syncing.set(true);
+        self.load_path(path);
+        self.data.tab_syncing.set(false);
+        self.rebuild_tab_strip();
+        self.save_session();
+    }
+
+    fn close_tab(&self, index: usize) {
+        if !self.dirty_confirm_discard("closing the tab") {
+            return;
+        }
+        let active = self.data.active_tab.get();
+        let mut tabs = self.data.tabs.borrow_mut();
+        if index >= tabs.len() {
+            return;
+        }
+        tabs.remove(index);
+        let remaining = tabs.len();
+        drop(tabs);
+        if remaining == 0 {
+            self.stop_slideshow();
+            self.stop_video();
+            self.stop_gif_animation();
+            self.engine.borrow_mut().close_document();
+            self.clear_document_views();
+            *self.data.path.borrow_mut() = None;
+            self.data.kind.set(DocumentKind::Unsupported);
+            self.filename_lbl.set_text("Viewer");
+            self.dims_lbl.set_text("Open a document");
+            self.show_notice("No document open", "Open an image, PDF, Office document, text, CSV, EPUB or video.");
+            self.rebuild_tab_strip();
+            self.update_nav_controls();
+            self.save_session();
+            return;
+        }
+        let new_index = if index < active {
+            active - 1
+        } else if active >= remaining {
+            remaining - 1
+        } else {
+            active
+        };
+        self.data.active_tab.set(new_index);
+        let path = self.data.tabs.borrow()[new_index].clone();
+        self.data.tab_syncing.set(true);
+        self.load_path(path);
+        self.data.tab_syncing.set(false);
+        self.rebuild_tab_strip();
+        self.save_session();
+    }
+
+    fn export_image_dialog(&self) {
+        let Some(rendered) = self.data.rendered.borrow().clone() else {
+            show_message(&self.window, "Export", "Open an image first.", MessageType::Info);
+            return;
+        };
+        let (orig_w, orig_h) = (rendered.width().max(1), rendered.height().max(1));
+        let Some(values) = ask_fields(
+            &self.window,
+            "Export image",
+            &[
+                ("Resize width in px (0 = keep)", &orig_w.to_string()),
+                ("Resize height in px (0 = keep)", &orig_h.to_string()),
+                ("Quality for JPEG/WebP (1-100)", "90"),
+            ],
+        ) else {
+            return;
+        };
+        let width: u32 = values[0].trim().parse().unwrap_or(0);
+        let height: u32 = values[1].trim().parse().unwrap_or(0);
+        let quality: u8 = values[2].trim().parse().unwrap_or(90).clamp(1, 100);
+        let suggestion = file_stem_suggestion(&self.data.path.borrow(), "-export", "png");
+        let Some(target) = choose_save_file(
+            &self.window,
+            "Export image",
+            &suggestion,
+            &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "pdf"],
+        ) else {
+            return;
+        };
+        let Some(mut rgba) = image_edit::pixbuf_to_rgba(&rendered) else {
+            show_message(&self.window, "Export failed", "The image could not be read.", MessageType::Error);
+            return;
+        };
+        if self.data.crop_mode.get() {
+            rgba = image_edit::crop_normalized(&rgba, self.data.crop_rect.get());
+        }
+        let mut image = image_edit::transform_view(
+            &rgba,
+            self.data.rotation.get(),
+            self.data.flip_h.get(),
+            self.data.flip_v.get(),
+        );
+        if width > 0 || height > 0 {
+            let (ow, oh) = image.dimensions();
+            let (nw, nh) = match (width > 0, height > 0) {
+                (true, true) => (width, height),
+                (true, false) => (width, ((oh as f64) * (width as f64) / (ow as f64)).round().max(1.0) as u32),
+                (false, true) => (((ow as f64) * (height as f64) / (oh as f64)).round().max(1.0) as u32, height),
+                _ => (ow, oh),
+            };
+            if nw != ow || nh != oh {
+                image = image::imageops::resize(&image, nw.max(1), nh.max(1), image::imageops::FilterType::Lanczos3);
+            }
+        }
+        let is_pdf = target
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("pdf"))
+            .unwrap_or(false);
+        let result = if is_pdf {
+            save_image_as_pdf(&image, &target)
+        } else {
+            image_edit::save_image_with_options(&image, &target, quality)
+        };
+        match result {
+            Ok(()) => {
+                self.data.crop_mode.set(false);
+                self.refresh_tools_panel();
+                self.canvas.queue_draw();
+                show_message(
+                    &self.window,
+                    "Export complete",
+                    &format!("Saved a new file to {}", target.display()),
+                    MessageType::Info,
+                );
+            }
+            Err(error) => show_message(&self.window, "Export failed", &error, MessageType::Error),
+        }
+    }
+}

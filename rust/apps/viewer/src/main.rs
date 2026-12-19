@@ -2,11 +2,14 @@
 //! the existing Rust document engine (PdfCraft, WordCraft, DeckCraft,
 //! craft-xlsx, craft-ods).
 
+mod animation;
 mod app;
 mod content;
 mod document;
 mod engine;
 mod image_edit;
+mod pdf_export;
+mod video;
 mod view_math;
 
 use finn_ui::gtk::prelude::WidgetExt;

@@ -11,7 +11,10 @@ Qt-only pieces follow.
 - **Frontend:** Rust, GTK 3 via `finn-ui` (`GlassWindow`, Cairo stage, CSS
   tokens, `SpringController`, in-process `resvg`/`image` decoding). The glass
   components and layout belong to FinnUI; GTK is the current window/widget
-  substrate of the SDK.
+  substrate of the SDK. Layout and visual decisions follow
+  `viewer-redesign/Viewer.pen` and its README/previews (48 px glass topbar,
+  grouped pills, conditional tabs, structured-document rail, bottom image
+  gallery strip, docked tools/reading panels, dark video stage).
 - **Document backend:** the existing `finn-doc-engine` daemon with CraftLibs
   is spawned per document and spoken to over its JSON-line Unix socket.
   `FINN_DOC_ENGINE` selects the binary; default `/usr/local/bin/finn-doc-engine`.
@@ -34,10 +37,12 @@ Qt-only pieces follow.
 | CSV / TSV | implemented | RFC 4180 parser, read-only grid, limits 128 MiB / 200k rows / 1024 columns |
 | EPUB | implemented basic | ZIP + XML spine parser, chapters, chapter navigation, text stage, find bar |
 | Printing | implemented basic | GTK print operation for current image/page (print dialog/CUPS backend) |
-| Video | open | honest notice; playback needs a GStreamer or ffmpeg frame pipeline |
-| Animated GIF playback | open | first frame decodes; frame playback and pause/frame counter still to port |
-| Tabs/session restore | open | single-document window; recent/session/tab model still to port |
-| Menus/i18n/global app menu | open | top bar/HUD only; in-window menu, translations and D-Bus global menu still to port |
+| Video | implemented basic | ffmpeg/ffprobe frame playback on dark stage, bottom transport dock (play/pause, skip, seek, time, audio via ffplay, mute, loop, fullscreen), frame save; codec/subtitle track menus are still limited |
+| Animated GIF playback | implemented | frame decoding in Rust, timed playback, Space pause, frame controls in the image inspector, frame counter in metadata |
+| Tabs/session restore | implemented | conditional 36 px tab strip, close/switch tabs, dirty-PDF discard guard, session restore of tab paths |
+| Menus/global app menu | partially | right-aligned overflow menu with document/edit/view/help actions; translations and D-Bus/KDE global menu remain open |
+| Design system | implemented from Viewer.pen | 48 px glass topbar with grouped page/zoom pills, 248 px rail only for structured docs, image gallery strip with blue selection ring and on-image prev/next, docked 308 px tools/reading panels, reading settings (size/paper), light/dark tokens from UI redesign |
+| Image export extras | implemented | resize width/height, JPEG/WebP quality, image-to-PDF export |
 
 ## Runtime
 

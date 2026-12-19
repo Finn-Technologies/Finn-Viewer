@@ -240,6 +240,42 @@ pub fn save_image_copy(image: &RgbaImage, path: &Path) -> Result<(), String> {
         .map_err(|error| format!("The image could not be saved: {error}"))
 }
 
+
+pub fn save_image_with_options(image: &RgbaImage, path: &Path, quality: u8) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "png".into());
+    match ext.as_str() {
+        "jpg" | "jpeg" => {
+            let file = std::fs::File::create(path)
+                .map_err(|error| format!("The image could not be saved: {error}"))?;
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                std::io::BufWriter::new(file),
+                quality.clamp(1, 100),
+            );
+            encoder
+                .encode_image(&image::DynamicImage::ImageRgba8(image.clone()))
+                .map_err(|error| format!("The image could not be saved: {error}"))
+        }
+        "webp" => {
+            let file = std::fs::File::create(path)
+                .map_err(|error| format!("The image could not be saved: {error}"))?;
+            let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(std::io::BufWriter::new(file));
+            encoder
+                .encode(
+                    image.as_raw(),
+                    image.width(),
+                    image.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|error| format!("The image could not be saved: {error}"))
+        }
+        _ => save_image_copy(image, path),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
