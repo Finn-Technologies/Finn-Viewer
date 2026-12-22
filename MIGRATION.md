@@ -1,6 +1,6 @@
 # Rust migration plan for Viewer-Neu
 
-Finn-Viewer is the future home of the Viewer. The Qt/QML Viewer-Neu remains the
+Viewer is the future home of the Viewer. The Qt/QML Viewer-Neu remains the
 feature reference; the Rust implementation uses the new glass layout and the
 existing Rust document engine (PdfCraft, WordCraft, DeckCraft, craft-xlsx,
 craft-ods) as backend. Feature parity comes first, UI polish and the remaining
